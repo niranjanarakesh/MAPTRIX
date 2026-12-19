@@ -34,6 +34,10 @@ import Svg, { Path } from 'react-native-svg';
 
 import { useTheme } from '../context/ThemeContext.jsx';
 
+import {
+  fetchTunnelsAlongRoute,
+} from '../services/tunnelDetection.js';
+
 // --------------------------------------------------
 // API CONFIGURATION
 // --------------------------------------------------
@@ -56,6 +60,9 @@ const MAP_STYLES = {
 };
 
 const DEFAULT_COORDINATES = [76.2673, 9.9312];
+
+// Distance at which the app will later trigger a pre-entry alert.
+const TUNNEL_ALERT_DISTANCE = 300;
 
 // --------------------------------------------------
 // HELPERS
@@ -87,6 +94,28 @@ function formatDuration(seconds) {
   if (minutes > 0) return `${minutes}m ${remainingSeconds}s`;
 
   return `${remainingSeconds}s`;
+}
+
+// Finds the closest point of a mapped tunnel to the current GPS position.
+function getDistanceToTunnel(location, tunnel) {
+  if (!location || !Array.isArray(tunnel?.coordinates)) {
+    return Infinity;
+  }
+
+  let minimumDistance = Infinity;
+
+  for (const point of tunnel.coordinates) {
+    const distance = calculateDistance(
+      location.latitude,
+      location.longitude,
+      point[0],
+      point[1]
+    );
+
+    minimumDistance = Math.min(minimumDistance, distance);
+  }
+
+  return minimumDistance;
 }
 
 // RoutePreview provides [latitude, longitude] coordinates.
@@ -356,15 +385,53 @@ export default function LiveNavigation({
   const [distanceTravelled, setDistanceTravelled] = useState(0);
   const [currentCoordinates, setCurrentCoordinates] = useState(null);
 
-  // Tunnel demo
+  // ------------------------------------------------
+  // TUNNEL DETECTION
+  // ------------------------------------------------
+
+  const [tunnels, setTunnels] = useState([]);
+  const [tunnelLoading, setTunnelLoading] = useState(false);
+  const [tunnelStatus, setTunnelStatus] = useState('not_checked');
+  const [tunnelError, setTunnelError] = useState('');
+
   const [simulatedTunnel, setSimulatedTunnel] = useState(false);
 
-  // Map
+  const tunnelRequestRef = useRef(false);
+
+  // Find the closest tunnel to the current GPS location.
+  const nearestTunnel = useMemo(() => {
+    if (!currentCoordinates || tunnels.length === 0) {
+      return null;
+    }
+
+    const sortedTunnels = tunnels
+      .map(tunnel => ({
+        ...tunnel,
+        distanceFromVehicle: getDistanceToTunnel(
+          currentCoordinates,
+          tunnel
+        ),
+      }))
+      .sort(
+        (a, b) =>
+          a.distanceFromVehicle - b.distanceFromVehicle
+      );
+
+    return sortedTunnels[0] || null;
+  }, [currentCoordinates, tunnels]);
+
+  // ------------------------------------------------
+  // MAP
+  // ------------------------------------------------
+
   const [mapLoaded, setMapLoaded] = useState(false);
   const [mapError, setMapError] = useState(false);
   const [selectedMapStyle, setSelectedMapStyle] = useState('streets');
 
-  // Journey recording
+  // ------------------------------------------------
+  // JOURNEY RECORDING
+  // ------------------------------------------------
+
   const [journeyActive, setJourneyActive] = useState(false);
   const [journeyDuration, setJourneyDuration] = useState(0);
   const [savedDistance, setSavedDistance] = useState(0);
@@ -377,7 +444,10 @@ export default function LiveNavigation({
   const lastTimerTickRef = useRef(null);
   const journeyActiveRef = useRef(false);
 
-  // Sensors
+  // ------------------------------------------------
+  // SENSORS
+  // ------------------------------------------------
+
   const [accelerometerActive, setAccelerometerActive] = useState(false);
   const [gyroscopeActive, setGyroscopeActive] = useState(false);
   const [magnetometerActive, setMagnetometerActive] = useState(false);
@@ -654,6 +724,54 @@ export default function LiveNavigation({
   }, []);
 
   // ------------------------------------------------
+  // FETCH REAL TUNNEL DATA
+  // ------------------------------------------------
+
+  const loadTunnelData = async () => {
+    if (!hasRoute) {
+      setTunnelStatus('no_route');
+      return;
+    }
+
+    if (tunnelRequestRef.current) return;
+
+    tunnelRequestRef.current = true;
+
+    setTunnelLoading(true);
+    setTunnelStatus('loading');
+    setTunnelError('');
+    setTunnels([]);
+
+    try {
+      console.log('MAPTRIX: Requesting tunnel data from OpenStreetMap...');
+
+      const results = await fetchTunnelsAlongRoute(routeCoordinates);
+
+      setTunnels(results);
+
+      if (results.length > 0) {
+        setTunnelStatus('found');
+
+        console.log(
+          `MAPTRIX: ${results.length} tunnel(s) found along the route.`
+        );
+      } else {
+        setTunnelStatus('none');
+
+        console.log('MAPTRIX: No mapped tunnels found along this route.');
+      }
+    } catch (error) {
+      console.log('Tunnel detection error:', error.message);
+
+      setTunnelError(error.message || 'Could not retrieve tunnel data.');
+      setTunnelStatus('error');
+    } finally {
+      setTunnelLoading(false);
+      tunnelRequestRef.current = false;
+    }
+  };
+
+  // ------------------------------------------------
   // TUNNEL SIMULATION
   // ------------------------------------------------
 
@@ -696,9 +814,13 @@ export default function LiveNavigation({
     setSavedDistance(0);
     setJourneyActive(true);
 
+    // Fetch mapped tunnel data after starting the journey.
+    // A tunnel-data failure will not stop journey recording.
+    loadTunnelData();
+
     Alert.alert(
       'Journey started',
-      'MAPTRIX is now recording this journey.'
+      'MAPTRIX is recording your journey and checking OpenStreetMap for tunnels along your route.'
     );
   };
 
@@ -841,6 +963,12 @@ export default function LiveNavigation({
 
   const gpsStatus = effectiveGPS ? 'OK' : 'LOST';
 
+  const tunnelDistanceDisplay = nearestTunnel
+    ? nearestTunnel.distanceFromVehicle < 1000
+      ? `${Math.round(nearestTunnel.distanceFromVehicle)} m`
+      : `${(nearestTunnel.distanceFromVehicle / 1000).toFixed(2)} km`
+    : '--';
+
   // ------------------------------------------------
   // UI
   // ------------------------------------------------
@@ -893,8 +1021,6 @@ export default function LiveNavigation({
                 minDisplacement={1}
               />
             )}
-
-            {/* ROUTE FROM ROUTE PREVIEW */}
 
             {routeGeoJSON && (
               <GeoJSONSource
@@ -1151,6 +1277,86 @@ export default function LiveNavigation({
         {/* BOTTOM TELEMETRY */}
 
         <View style={styles.bottomOverlay}>
+          {/* TUNNEL DETECTION STATUS */}
+
+          <View
+            style={[
+              styles.tunnelInfoCard,
+              {
+                backgroundColor: colors.card,
+                borderColor: colors.border,
+              },
+            ]}
+          >
+            <View style={styles.tunnelInfoHeader}>
+              <Text style={[styles.tunnelInfoTitle, { color: colors.text }]}>
+                <Text>Mapped Tunnel Detection</Text>
+              </Text>
+
+              {tunnelLoading && (
+                <ActivityIndicator size="small" color={colors.primary} />
+              )}
+            </View>
+
+            {tunnelStatus === 'not_checked' && (
+              <Text style={[styles.tunnelInfoText, { color: colors.muted }]}>
+                Start your journey to check OpenStreetMap for tunnels along your route.
+              </Text>
+            )}
+
+            {tunnelStatus === 'loading' && (
+              <Text style={[styles.tunnelInfoText, { color: colors.muted }]}>
+                Searching OpenStreetMap tunnel data...
+              </Text>
+            )}
+
+            {tunnelStatus === 'found' && nearestTunnel && (
+              <>
+                <Text style={[styles.tunnelInfoName, { color: colors.primary }]}>
+                  {nearestTunnel.name}
+                </Text>
+
+                <View style={styles.tunnelDistanceRow}>
+                  <Text style={[styles.tunnelInfoText, { color: colors.text }]}>
+                    Distance from your location
+                  </Text>
+
+                  <Text style={[styles.tunnelDistance, { color: colors.primary }]}>
+                    {tunnelDistanceDisplay}
+                  </Text>
+                </View>
+
+                <Text style={[styles.tunnelInfoText, { color: colors.muted }]}>
+                  {tunnels.length} mapped tunnel section(s) found along your route.
+                </Text>
+
+                {nearestTunnel.distanceFromVehicle <= TUNNEL_ALERT_DISTANCE && (
+                  <Text style={[styles.tunnelApproachText, { color: colors.dr }]}>
+                    You are within 300 metres of a mapped tunnel section.
+                  </Text>
+                )}
+              </>
+            )}
+
+            {tunnelStatus === 'found' && !nearestTunnel && (
+              <Text style={[styles.tunnelInfoText, { color: colors.muted }]}>
+                Tunnel data found. Waiting for your GPS location.
+              </Text>
+            )}
+
+            {tunnelStatus === 'none' && (
+              <Text style={[styles.tunnelInfoText, { color: colors.muted }]}>
+                No mapped tunnels were found along this route. This does not guarantee that the route has no tunnels.
+              </Text>
+            )}
+
+            {tunnelStatus === 'error' && (
+              <Text style={[styles.tunnelErrorText, { color: colors.dr }]}>
+                Could not retrieve tunnel data: {tunnelError}
+              </Text>
+            )}
+          </View>
+
           {/* JOURNEY CONTROL */}
 
           <View
@@ -1611,6 +1817,56 @@ const styles = StyleSheet.create({
     left: 9,
     right: 9,
     gap: 7,
+  },
+
+  tunnelInfoCard: {
+    borderRadius: 9,
+    borderWidth: 1,
+    padding: 9,
+    gap: 5,
+  },
+
+  tunnelInfoHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+
+  tunnelInfoTitle: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+
+  tunnelInfoName: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+
+  tunnelInfoText: {
+    fontSize: 9,
+    lineHeight: 13,
+  },
+
+  tunnelDistanceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 5,
+  },
+
+  tunnelDistance: {
+    fontSize: 14,
+    fontWeight: '800',
+  },
+
+  tunnelApproachText: {
+    fontSize: 9,
+    fontWeight: '700',
+  },
+
+  tunnelErrorText: {
+    fontSize: 9,
+    lineHeight: 13,
   },
 
   journeyControlCard: {
