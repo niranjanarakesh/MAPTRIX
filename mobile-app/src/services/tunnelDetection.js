@@ -1,11 +1,18 @@
 
-const OVERPASS_URL = 'https://overpass-api.de/api/interpreter';
+const OVERPASS_SERVERS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+];
 
 // Approximately 500 metres of extra area around the route.
 const ROUTE_BUFFER = 0.005;
 
 // Maximum distance between a tunnel and the selected route.
 const ROUTE_MATCH_DISTANCE = 60;
+
+// Maximum time allowed for one server request.
+const REQUEST_TIMEOUT = 30000;
 
 function toRadians(value) {
   return (value * Math.PI) / 180;
@@ -23,8 +30,11 @@ function calculateDistance(lat1, lon1, lat2, lon2) {
       Math.cos(toRadians(lat2)) *
       Math.sin(dLon / 2) ** 2;
 
-  return earthRadius * 2 *
-    Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return (
+    earthRadius *
+    2 *
+    Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+  );
 }
 
 // Distance from a point to a route segment.
@@ -56,14 +66,18 @@ function distanceToSegment(point, start, end) {
     0,
     Math.min(
       1,
-      ((px - ax) * dx + (py - ay) * dy) / lengthSquared
+      ((px - ax) * dx + (py - ay) * dy) /
+        lengthSquared
     )
   );
 
   const closestX = ax + t * dx;
   const closestY = ay + t * dy;
 
-  return Math.hypot(px - closestX, py - closestY);
+  return Math.hypot(
+    px - closestX,
+    py - closestY
+  );
 }
 
 function distanceToRoute(point, routeCoordinates) {
@@ -76,21 +90,33 @@ function distanceToRoute(point, routeCoordinates) {
       routeCoordinates[i + 1]
     );
 
-    minimumDistance = Math.min(minimumDistance, distance);
+    minimumDistance = Math.min(
+      minimumDistance,
+      distance
+    );
   }
 
   return minimumDistance;
 }
 
 function getRouteBoundingBox(routeCoordinates) {
-  const latitudes = routeCoordinates.map(point => point[0]);
-  const longitudes = routeCoordinates.map(point => point[1]);
+  let south = Infinity;
+  let north = -Infinity;
+  let west = Infinity;
+  let east = -Infinity;
+
+  for (const point of routeCoordinates) {
+    south = Math.min(south, point[0]);
+    north = Math.max(north, point[0]);
+    west = Math.min(west, point[1]);
+    east = Math.max(east, point[1]);
+  }
 
   return {
-    south: Math.min(...latitudes) - ROUTE_BUFFER,
-    north: Math.max(...latitudes) + ROUTE_BUFFER,
-    west: Math.min(...longitudes) - ROUTE_BUFFER,
-    east: Math.max(...longitudes) + ROUTE_BUFFER,
+    south: south - ROUTE_BUFFER,
+    north: north + ROUTE_BUFFER,
+    west: west - ROUTE_BUFFER,
+    east: east + ROUTE_BUFFER,
   };
 }
 
@@ -110,9 +136,50 @@ function isValidRoute(routeCoordinates) {
   );
 }
 
+async function requestTunnelData(server, query) {
+  const controller = new AbortController();
+
+  const timeout = setTimeout(() => {
+    controller.abort();
+  }, REQUEST_TIMEOUT);
+
+  try {
+    const response = await fetch(server, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type':
+          'application/x-www-form-urlencoded;charset=UTF-8',
+      },
+      body: `data=${encodeURIComponent(query)}`,
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      throw new Error(
+        `Server returned HTTP ${response.status}`
+      );
+    }
+
+    const data = await response.json();
+
+    if (!data || !Array.isArray(data.elements)) {
+      throw new Error(
+        'Invalid tunnel data received from OpenStreetMap.'
+      );
+    }
+
+    return data;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export async function fetchTunnelsAlongRoute(routeCoordinates) {
   if (!isValidRoute(routeCoordinates)) {
-    throw new Error('A valid navigation route is required.');
+    throw new Error(
+      'A valid navigation route is required.'
+    );
   }
 
   const route = routeCoordinates.map(point => [
@@ -137,24 +204,43 @@ export async function fetchTunnelsAlongRoute(routeCoordinates) {
     out body geom;
   `;
 
-  const response = await fetch(OVERPASS_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: `data=${encodeURIComponent(query)}`,
-  });
+  let data = null;
+  const serverErrors = [];
 
-  if (!response.ok) {
-    throw new Error(
-      `OpenStreetMap request failed (${response.status}).`
-    );
+  // Try each Overpass server until one succeeds.
+  for (const server of OVERPASS_SERVERS) {
+    try {
+      console.log(
+        `MAPTRIX: Requesting tunnel data from ${server}`
+      );
+
+      data = await requestTunnelData(server, query);
+
+      console.log(
+        'MAPTRIX: Tunnel data successfully received.'
+      );
+
+      break;
+    } catch (error) {
+      const message =
+        error.name === 'AbortError'
+          ? 'Request timed out'
+          : error.message || 'Unknown request error';
+
+      console.log(
+        `MAPTRIX: Overpass server failed: ${message}`
+      );
+
+      serverErrors.push(message);
+    }
   }
 
-  const data = await response.json();
-
-  if (!Array.isArray(data.elements)) {
-    throw new Error('Invalid tunnel data received from OpenStreetMap.');
+  if (!data) {
+    throw new Error(
+      `Could not retrieve tunnel data from OpenStreetMap. ` +
+      `Tried ${OVERPASS_SERVERS.length} servers. ` +
+      `Last error: ${serverErrors[serverErrors.length - 1]}`
+    );
   }
 
   const tunnels = data.elements
@@ -170,11 +256,19 @@ export async function fetchTunnelsAlongRoute(routeCoordinates) {
         Number(point.lon),
       ]);
 
-      const minimumRouteDistance = Math.min(
-        ...coordinates.map(point =>
-          distanceToRoute(point, route)
-        )
-      );
+      let minimumRouteDistance = Infinity;
+
+      for (const point of coordinates) {
+        const distance = distanceToRoute(
+          point,
+          route
+        );
+
+        minimumRouteDistance = Math.min(
+          minimumRouteDistance,
+          distance
+        );
+      }
 
       return {
         id: element.id,
@@ -183,13 +277,19 @@ export async function fetchTunnelsAlongRoute(routeCoordinates) {
         coordinates,
         entrance: coordinates[0],
         exit: coordinates[coordinates.length - 1],
-        distanceFromRoute: Math.round(minimumRouteDistance),
+        distanceFromRoute: Math.round(
+          minimumRouteDistance
+        ),
       };
     })
     .filter(
       tunnel =>
         tunnel.distanceFromRoute <= ROUTE_MATCH_DISTANCE
     );
+
+  console.log(
+    `MAPTRIX: ${tunnels.length} tunnel(s) found near the route.`
+  );
 
   return tunnels;
 }

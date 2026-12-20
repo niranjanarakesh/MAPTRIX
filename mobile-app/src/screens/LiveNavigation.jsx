@@ -34,9 +34,13 @@ import Svg, { Path } from 'react-native-svg';
 
 import { useTheme } from '../context/ThemeContext.jsx';
 
+import { fetchTunnelsAlongRoute } from '../services/tunnelDetection.js';
+
 import {
-  fetchTunnelsAlongRoute,
-} from '../services/tunnelDetection.js';
+  initializeDeadReckoning,
+  updateDeadReckoning,
+  getDeadReckoningPosition,
+} from '../services/deadReckoningService.js';
 
 // --------------------------------------------------
 // API CONFIGURATION
@@ -60,9 +64,11 @@ const MAP_STYLES = {
 };
 
 const DEFAULT_COORDINATES = [76.2673, 9.9312];
-
-// Distance at which the app will later trigger a pre-entry alert.
 const TUNNEL_ALERT_DISTANCE = 300;
+
+// Controlled speed used ONLY for the tunnel demonstration
+// when the phone is stationary or GPS reports no speed.
+const DEMO_WALKING_SPEED_MPS = 1.2;
 
 // --------------------------------------------------
 // HELPERS
@@ -85,6 +91,90 @@ function calculateDistance(lat1, lon1, lat2, lon2) {
     Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+function calculateBearing(start, end) {
+  if (!start || !end) return null;
+
+  const toRadians = value => value * Math.PI / 180;
+  const toDegrees = value => value * 180 / Math.PI;
+
+  const lat1 = toRadians(start.latitude);
+  const lat2 = toRadians(end.latitude);
+  const longitudeDifference = toRadians(
+    end.longitude - start.longitude
+  );
+
+  const y =
+    Math.sin(longitudeDifference) * Math.cos(lat2);
+
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) -
+    Math.sin(lat1) * Math.cos(lat2) *
+      Math.cos(longitudeDifference);
+
+  return (toDegrees(Math.atan2(y, x)) + 360) % 360;
+}
+
+// Finds a route direction using the route point closest to the
+// last known GPS position.
+function getRouteHeading(location, routeCoordinates) {
+  if (
+    !location ||
+    !Array.isArray(routeCoordinates) ||
+    routeCoordinates.length < 2
+  ) {
+    return null;
+  }
+
+  let nearestIndex = -1;
+  let minimumDistance = Infinity;
+
+  routeCoordinates.forEach((point, index) => {
+    if (!Array.isArray(point) || point.length < 2) return;
+
+    const distance = calculateDistance(
+      location.latitude,
+      location.longitude,
+      Number(point[0]),
+      Number(point[1])
+    );
+
+    if (distance < minimumDistance) {
+      minimumDistance = distance;
+      nearestIndex = index;
+    }
+  });
+
+  if (nearestIndex < 0) return null;
+
+  const nextIndex = Math.min(
+    nearestIndex + 1,
+    routeCoordinates.length - 1
+  );
+
+  const previousIndex = Math.max(nearestIndex - 1, 0);
+
+  const startPoint =
+    nearestIndex < routeCoordinates.length - 1
+      ? routeCoordinates[nearestIndex]
+      : routeCoordinates[previousIndex];
+
+  const endPoint =
+    nearestIndex < routeCoordinates.length - 1
+      ? routeCoordinates[nextIndex]
+      : routeCoordinates[nearestIndex];
+
+  return calculateBearing(
+    {
+      latitude: Number(startPoint[0]),
+      longitude: Number(startPoint[1]),
+    },
+    {
+      latitude: Number(endPoint[0]),
+      longitude: Number(endPoint[1]),
+    }
+  );
+}
+
 function formatDuration(seconds) {
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor((seconds % 3600) / 60);
@@ -96,7 +186,6 @@ function formatDuration(seconds) {
   return `${remainingSeconds}s`;
 }
 
-// Finds the closest point of a mapped tunnel to the current GPS position.
 function getDistanceToTunnel(location, tunnel) {
   if (!location || !Array.isArray(tunnel?.coordinates)) {
     return Infinity;
@@ -118,8 +207,6 @@ function getDistanceToTunnel(location, tunnel) {
   return minimumDistance;
 }
 
-// RoutePreview provides [latitude, longitude] coordinates.
-// MapLibre GeoJSON requires [longitude, latitude].
 function createRouteGeoJSON(routeCoordinates) {
   if (!Array.isArray(routeCoordinates) || routeCoordinates.length < 2) {
     return null;
@@ -342,7 +429,7 @@ export default function LiveNavigation({
   const cameraRef = useRef(null);
 
   // ------------------------------------------------
-  // RECEIVE ROUTE FROM ROUTE PREVIEW
+  // ROUTE INFORMATION
   // ------------------------------------------------
 
   const routeParams = route?.params || {};
@@ -385,6 +472,20 @@ export default function LiveNavigation({
   const [distanceTravelled, setDistanceTravelled] = useState(0);
   const [currentCoordinates, setCurrentCoordinates] = useState(null);
 
+  const lastHeadingRef = useRef(null);
+  const lastGpsFixRef = useRef(null);
+
+  // ------------------------------------------------
+  // DEAD RECKONING
+  // ------------------------------------------------
+
+  const deadReckoningRef = useRef(null);
+  const drDistanceRef = useRef(0);
+
+  const [drCoordinates, setDrCoordinates] = useState(null);
+  const [drUncertainty, setDrUncertainty] = useState(0);
+  const [drDistance, setDrDistance] = useState(0);
+
   // ------------------------------------------------
   // TUNNEL DETECTION
   // ------------------------------------------------
@@ -398,9 +499,16 @@ export default function LiveNavigation({
 
   const tunnelRequestRef = useRef(false);
 
-  // Find the closest tunnel to the current GPS location.
+  const effectiveGPS = gpsAvailable && !simulatedTunnel;
+
+  // GPS coordinates are frozen during tunnel simulation.
+  // The estimated DR coordinates are used instead.
+  const displayCoordinates = simulatedTunnel
+    ? drCoordinates || currentCoordinates
+    : currentCoordinates;
+
   const nearestTunnel = useMemo(() => {
-    if (!currentCoordinates || tunnels.length === 0) {
+    if (!displayCoordinates || tunnels.length === 0) {
       return null;
     }
 
@@ -408,7 +516,7 @@ export default function LiveNavigation({
       .map(tunnel => ({
         ...tunnel,
         distanceFromVehicle: getDistanceToTunnel(
-          currentCoordinates,
+          displayCoordinates,
           tunnel
         ),
       }))
@@ -418,7 +526,7 @@ export default function LiveNavigation({
       );
 
     return sortedTunnels[0] || null;
-  }, [currentCoordinates, tunnels]);
+  }, [displayCoordinates, tunnels]);
 
   // ------------------------------------------------
   // MAP
@@ -427,6 +535,22 @@ export default function LiveNavigation({
   const [mapLoaded, setMapLoaded] = useState(false);
   const [mapError, setMapError] = useState(false);
   const [selectedMapStyle, setSelectedMapStyle] = useState('streets');
+
+  const activeMapStyle = MAP_STYLES[selectedMapStyle];
+
+  const initialCenter = currentCoordinates
+    ? [currentCoordinates.longitude, currentCoordinates.latitude]
+    : destinationCoordinates
+      ? [
+          Number(destinationCoordinates.longitude),
+          Number(destinationCoordinates.latitude),
+        ]
+      : originCoordinates
+        ? [
+            Number(originCoordinates.longitude),
+            Number(originCoordinates.latitude),
+          ]
+        : DEFAULT_COORDINATES;
 
   // ------------------------------------------------
   // JOURNEY RECORDING
@@ -457,27 +581,6 @@ export default function LiveNavigation({
     rotation: 0,
     magnetic: 0,
   });
-
-  const activeMapStyle = MAP_STYLES[selectedMapStyle];
-  const effectiveGPS = gpsAvailable && !simulatedTunnel;
-
-  // ------------------------------------------------
-  // INITIAL MAP CAMERA
-  // ------------------------------------------------
-
-  const initialCenter = currentCoordinates
-    ? [currentCoordinates.longitude, currentCoordinates.latitude]
-    : destinationCoordinates
-      ? [
-          Number(destinationCoordinates.longitude),
-          Number(destinationCoordinates.latitude),
-        ]
-      : originCoordinates
-        ? [
-            Number(originCoordinates.longitude),
-            Number(originCoordinates.latitude),
-          ]
-        : DEFAULT_COORDINATES;
 
   // ------------------------------------------------
   // CHANGE MAP STYLE
@@ -539,6 +642,10 @@ export default function LiveNavigation({
           position => {
             if (!mounted) return;
 
+            // Do not replace the frozen GPS position during
+            // simulated tunnel mode.
+            if (simulatedTunnel) return;
+
             const coords = position.coords;
 
             const newCoordinates = {
@@ -547,6 +654,15 @@ export default function LiveNavigation({
             };
 
             setCurrentCoordinates(newCoordinates);
+
+            lastGpsFixRef.current = Date.now();
+
+            if (
+              Number.isFinite(coords.heading) &&
+              coords.heading >= 0
+            ) {
+              lastHeadingRef.current = coords.heading;
+            }
 
             setSpeed(
               coords.speed !== null && coords.speed >= 0
@@ -570,7 +686,9 @@ export default function LiveNavigation({
 
                 if (moved < 100) {
                   journeyDistanceRef.current += moved;
-                  setDistanceTravelled(journeyDistanceRef.current);
+                  setDistanceTravelled(
+                    journeyDistanceRef.current + drDistanceRef.current
+                  );
                 }
               }
 
@@ -593,7 +711,98 @@ export default function LiveNavigation({
       mounted = false;
       subscription?.remove();
     };
-  }, []);
+  }, [simulatedTunnel]);
+
+  // ------------------------------------------------
+  // DEAD RECKONING UPDATE LOOP
+  // ------------------------------------------------
+
+  useEffect(() => {
+    if (!simulatedTunnel || !deadReckoningRef.current) {
+      return;
+    }
+
+    const interval = setInterval(() => {
+      try {
+        const routeHeading = getRouteHeading(
+          currentCoordinates,
+          routeCoordinates
+        );
+
+        const heading =
+          lastHeadingRef.current !== null
+            ? lastHeadingRef.current
+            : routeHeading !== null
+              ? routeHeading
+              : 0;
+
+        // Use the last GPS speed when available.
+        // When stationary, use a controlled demo walking speed.
+        // This makes it possible to test the DR display at home.
+        const measuredSpeedMps = speed / 3.6;
+
+        const speedMps =
+          measuredSpeedMps > 0.5
+            ? measuredSpeedMps
+            : DEMO_WALKING_SPEED_MPS;
+
+        const previousPosition = getDeadReckoningPosition(
+          deadReckoningRef.current
+        );
+
+        const nextState = updateDeadReckoning(
+          deadReckoningRef.current,
+          {
+            speedMps,
+            headingDegrees: heading,
+            timestamp: Date.now(),
+          }
+        );
+
+        deadReckoningRef.current = nextState;
+
+        const nextPosition = getDeadReckoningPosition(nextState);
+
+        if (
+          previousPosition &&
+          nextPosition &&
+          Number.isFinite(nextPosition.latitude) &&
+          Number.isFinite(nextPosition.longitude)
+        ) {
+          const moved = calculateDistance(
+            previousPosition.latitude,
+            previousPosition.longitude,
+            nextPosition.latitude,
+            nextPosition.longitude
+          );
+
+          drDistanceRef.current += moved;
+
+          setDrDistance(drDistanceRef.current);
+
+          setDrCoordinates({
+            latitude: nextPosition.latitude,
+            longitude: nextPosition.longitude,
+          });
+
+          setDistanceTravelled(
+            journeyDistanceRef.current + drDistanceRef.current
+          );
+        }
+
+        if (
+          nextPosition &&
+          Number.isFinite(nextPosition.uncertaintyMeters)
+        ) {
+          setDrUncertainty(nextPosition.uncertaintyMeters);
+        }
+      } catch (error) {
+        console.log('Dead reckoning update error:', error.message);
+      }
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [simulatedTunnel, currentCoordinates, routeCoordinates, speed]);
 
   // ------------------------------------------------
   // JOURNEY TIMER AND GPS OUTAGE TIME
@@ -772,11 +981,90 @@ export default function LiveNavigation({
   };
 
   // ------------------------------------------------
-  // TUNNEL SIMULATION
+  // TUNNEL SIMULATION / DEAD RECKONING INITIALIZATION
   // ------------------------------------------------
 
   const toggleTunnelSimulation = () => {
-    setSimulatedTunnel(previous => !previous);
+    if (!simulatedTunnel) {
+      if (!currentCoordinates) {
+        Alert.alert(
+          'Location unavailable',
+          'Wait until Maptrix receives your GPS location before starting the tunnel demonstration.'
+        );
+        return;
+      }
+
+      const routeHeading = getRouteHeading(
+        currentCoordinates,
+        routeCoordinates
+      );
+
+      const heading =
+        lastHeadingRef.current !== null
+          ? lastHeadingRef.current
+          : routeHeading !== null
+            ? routeHeading
+            : 0;
+
+      const initialSpeedMps =
+        speed / 3.6 > 0.5
+          ? speed / 3.6
+          : DEMO_WALKING_SPEED_MPS;
+
+      try {
+        const initialState = initializeDeadReckoning({
+          latitude: currentCoordinates.latitude,
+          longitude: currentCoordinates.longitude,
+          speedMps: initialSpeedMps,
+          headingDegrees: heading,
+          timestamp: Date.now(),
+        });
+
+        deadReckoningRef.current = initialState;
+        drDistanceRef.current = 0;
+
+        const initialPosition =
+          getDeadReckoningPosition(initialState);
+
+        setDrCoordinates({
+          latitude: initialPosition.latitude,
+          longitude: initialPosition.longitude,
+        });
+
+        setDrDistance(0);
+        setDrUncertainty(
+          initialPosition.uncertaintyMeters || 0
+        );
+
+        setSimulatedTunnel(true);
+
+        Alert.alert(
+          'Tunnel simulation started',
+          'GPS positioning is now simulated as unavailable. MAPTRIX will estimate your position using dead reckoning.'
+        );
+      } catch (error) {
+        console.log('DR initialization error:', error.message);
+
+        Alert.alert(
+          'Could not start dead reckoning',
+          'Please check the deadReckoningService.js file.'
+        );
+      }
+    } else {
+      setSimulatedTunnel(false);
+
+      deadReckoningRef.current = null;
+      drDistanceRef.current = 0;
+
+      setDrCoordinates(null);
+      setDrDistance(0);
+      setDrUncertainty(0);
+
+      Alert.alert(
+        'Tunnel simulation ended',
+        'GPS mode has been restored. Waiting for the next GPS update.'
+      );
+    }
   };
 
   // ------------------------------------------------
@@ -802,6 +1090,8 @@ export default function LiveNavigation({
 
     journeyStartRef.current = Date.now();
     journeyDistanceRef.current = 0;
+    drDistanceRef.current = 0;
+
     previousJourneyPositionRef.current = currentCoordinates;
     journeySOSRef.current = false;
     gpsOutageSecondsRef.current = 0;
@@ -812,10 +1102,9 @@ export default function LiveNavigation({
     setDistanceTravelled(0);
     setJourneyDuration(0);
     setSavedDistance(0);
+    setDrDistance(0);
     setJourneyActive(true);
 
-    // Fetch mapped tunnel data after starting the journey.
-    // A tunnel-data failure will not stop journey recording.
     loadTunnelData();
 
     Alert.alert(
@@ -839,7 +1128,8 @@ export default function LiveNavigation({
       (endedAt - journeyStartRef.current) / 1000
     );
 
-    const distanceMeters = journeyDistanceRef.current;
+    const gpsDistanceMeters = journeyDistanceRef.current;
+    const estimatedDistanceMeters = drDistanceRef.current;
 
     const trip = {
       id: `journey-${endedAt}`,
@@ -849,9 +1139,10 @@ export default function LiveNavigation({
       startedAt: new Date(journeyStartRef.current).toISOString(),
       endedAt: new Date(endedAt).toISOString(),
       durationSeconds,
-      distanceMeters,
+      distanceMeters: gpsDistanceMeters + estimatedDistanceMeters,
+      gpsDistanceMeters,
       gpsOutageSeconds: gpsOutageSecondsRef.current,
-      drDistanceMeters: null,
+      drDistanceMeters: estimatedDistanceMeters,
       sosSent: journeySOSRef.current,
     };
 
@@ -876,12 +1167,16 @@ export default function LiveNavigation({
       previousJourneyPositionRef.current = null;
 
       setJourneyActive(false);
-      setSavedDistance(distanceMeters);
-      setDistanceTravelled(distanceMeters);
+
+      const totalDistance =
+        gpsDistanceMeters + estimatedDistanceMeters;
+
+      setSavedDistance(totalDistance);
+      setDistanceTravelled(totalDistance);
 
       Alert.alert(
         'Journey saved',
-        `Your trip has been saved to Journey History.\n\nDistance: ${(distanceMeters / 1000).toFixed(2)} km\nDuration: ${formatDuration(durationSeconds)}`
+        `Your trip has been saved to Journey History.\n\nTotal distance: ${(totalDistance / 1000).toFixed(2)} km\nGPS distance: ${(gpsDistanceMeters / 1000).toFixed(2)} km\nDR distance: ${estimatedDistanceMeters.toFixed(1)} m\nDuration: ${formatDuration(durationSeconds)}`
       );
     } catch (error) {
       console.log('Journey save error:', error.message);
@@ -898,7 +1193,7 @@ export default function LiveNavigation({
   // ------------------------------------------------
 
   const handleRecenter = () => {
-    if (!currentCoordinates) {
+    if (!displayCoordinates) {
       Alert.alert(
         'Location Unavailable',
         'Waiting for your phone GPS location. Please check location permission and GPS settings.'
@@ -908,8 +1203,8 @@ export default function LiveNavigation({
 
     cameraRef.current?.easeTo({
       center: [
-        currentCoordinates.longitude,
-        currentCoordinates.latitude,
+        displayCoordinates.longitude,
+        displayCoordinates.latitude,
       ],
       zoom: 16,
       duration: 800,
@@ -952,12 +1247,16 @@ export default function LiveNavigation({
 
   const speedDisplay = effectiveGPS
     ? Math.round(speed).toString()
-    : '--';
+    : simulatedTunnel
+      ? `${(DEMO_WALKING_SPEED_MPS * 3.6).toFixed(1)}*`
+      : '--';
 
   const accuracyDisplay =
     effectiveGPS && accuracy !== null
       ? `±${Math.round(accuracy)}m`
-      : '--';
+      : simulatedTunnel
+        ? `±${Math.round(drUncertainty)}m`
+        : '--';
 
   const travelledDisplay = (distanceTravelled / 1000).toFixed(2);
 
@@ -1013,7 +1312,7 @@ export default function LiveNavigation({
               }}
             />
 
-            {gpsPermission && (
+            {effectiveGPS && gpsPermission && (
               <UserLocation
                 animated
                 accuracy
@@ -1103,7 +1402,11 @@ export default function LiveNavigation({
               />
 
               <Text style={[styles.modeText, { color: colors.text }]}>
-                {effectiveGPS ? 'GPS MODE' : 'GPS SIGNAL LOST'}
+                {effectiveGPS
+                  ? 'GPS MODE'
+                  : simulatedTunnel
+                    ? 'DEAD RECKONING MODE'
+                    : 'GPS SIGNAL LOST'}
               </Text>
             </View>
 
@@ -1149,7 +1452,9 @@ export default function LiveNavigation({
 
             <View style={styles.instructionText}>
               <Text style={[styles.instructionTitle, { color: colors.text }]}>
-                Live Location Tracking
+                {simulatedTunnel
+                  ? 'Estimated Dead Reckoning Position'
+                  : 'Live Location Tracking'}
               </Text>
 
               <Text
@@ -1158,10 +1463,16 @@ export default function LiveNavigation({
                   { color: colors.primary },
                 ]}
               >
-                {currentCoordinates
-                  ? `${currentCoordinates.latitude.toFixed(5)}, ${currentCoordinates.longitude.toFixed(5)}`
+                {displayCoordinates
+                  ? `${displayCoordinates.latitude.toFixed(6)}, ${displayCoordinates.longitude.toFixed(6)}`
                   : 'Waiting for GPS location...'}
               </Text>
+
+              {simulatedTunnel && (
+                <Text style={[styles.sensorNote, { color: colors.dr }]}>
+                  Approximate position · Uncertainty ±{Math.round(drUncertainty)} m
+                </Text>
+              )}
             </View>
           </View>
 
@@ -1235,8 +1546,6 @@ export default function LiveNavigation({
             )}
           </View>
 
-          {/* MAP STYLE SELECTOR */}
-
           <MapStyleSelector
             selectedStyle={selectedMapStyle}
             onSelect={changeMapStyle}
@@ -1290,7 +1599,7 @@ export default function LiveNavigation({
           >
             <View style={styles.tunnelInfoHeader}>
               <Text style={[styles.tunnelInfoTitle, { color: colors.text }]}>
-                <Text>Mapped Tunnel Detection</Text>
+                Mapped Tunnel Detection
               </Text>
 
               {tunnelLoading && (
@@ -1340,7 +1649,7 @@ export default function LiveNavigation({
 
             {tunnelStatus === 'found' && !nearestTunnel && (
               <Text style={[styles.tunnelInfoText, { color: colors.muted }]}>
-                Tunnel data found. Waiting for your GPS location.
+                Tunnel data found. Waiting for your location.
               </Text>
             )}
 
@@ -1410,7 +1719,7 @@ export default function LiveNavigation({
           >
             <TelemetryItem
               value={speedDisplay}
-              label="km/h"
+              label={simulatedTunnel ? 'km/h · demo' : 'km/h'}
               color={colors.primary}
               mutedColor={colors.muted}
             />
@@ -1438,11 +1747,17 @@ export default function LiveNavigation({
 
             <TelemetryItem
               value={accuracyDisplay}
-              label="GPS accuracy"
-              color={colors.gps}
+              label={simulatedTunnel ? 'DR uncertainty' : 'GPS accuracy'}
+              color={simulatedTunnel ? colors.dr : colors.gps}
               mutedColor={colors.muted}
             />
           </View>
+
+          {simulatedTunnel && (
+            <Text style={[styles.drNote, { color: colors.dr }]}>
+              *Demo speed is assumed when GPS speed is unavailable. This is not a sensor-measured walking speed.
+            </Text>
+          )}
 
           {/* SENSOR STATUS */}
 
@@ -1933,6 +2248,12 @@ const styles = StyleSheet.create({
   telemetryDivider: {
     width: 1,
     height: 32,
+  },
+
+  drNote: {
+    fontSize: 8,
+    textAlign: 'center',
+    paddingHorizontal: 5,
   },
 
   sensorPanel: {
