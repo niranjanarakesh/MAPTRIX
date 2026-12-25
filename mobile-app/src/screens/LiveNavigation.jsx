@@ -9,10 +9,12 @@ import {
   Pressable,
   Alert,
   ActivityIndicator,
+  ScrollView,
 } from 'react-native';
 
 import { SafeAreaView } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import {triggerTunnelAlert,} from '../services/tunnelAlertService.js';
 
 import {
   Map,
@@ -42,8 +44,15 @@ import {
   getDeadReckoningPosition,
 } from '../services/deadReckoningService.js';
 
+import {
+  createDummyTunnel,
+  createTunnelSafetySession,
+  getRemainingSeconds,
+  formatCountdown,
+} from '../services/tunnelSafetyTest.js';
+
 // --------------------------------------------------
-// API CONFIGURATION
+// CONFIGURATION
 // --------------------------------------------------
 
 const MAPTILER_KEY = process.env.EXPO_PUBLIC_MAPTILER_KEY;
@@ -65,13 +74,12 @@ const MAP_STYLES = {
 
 const DEFAULT_COORDINATES = [76.2673, 9.9312];
 const TUNNEL_ALERT_DISTANCE = 300;
-
-// Controlled speed used ONLY for the tunnel demonstration
-// when the phone is stationary or GPS reports no speed.
 const DEMO_WALKING_SPEED_MPS = 1.2;
+const DUMMY_TUNNEL_LENGTH_METERS = 120;
+const DUMMY_TUNNEL_COUNTDOWN_SECONDS = 30;
 
 // --------------------------------------------------
-// HELPERS
+// HELPER FUNCTIONS
 // --------------------------------------------------
 
 function calculateDistance(lat1, lon1, lat2, lon2) {
@@ -87,18 +95,22 @@ function calculateDistance(lat1, lon1, lat2, lon2) {
       Math.cos(toRadians(lat2)) *
       Math.sin(dLon / 2) ** 2;
 
-  return earthRadius * 2 *
-    Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return (
+    earthRadius *
+    2 *
+    Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+  );
 }
 
 function calculateBearing(start, end) {
   if (!start || !end) return null;
 
-  const toRadians = value => value * Math.PI / 180;
-  const toDegrees = value => value * 180 / Math.PI;
+  const toRadians = value => (value * Math.PI) / 180;
+  const toDegrees = value => (value * 180) / Math.PI;
 
   const lat1 = toRadians(start.latitude);
   const lat2 = toRadians(end.latitude);
+
   const longitudeDifference = toRadians(
     end.longitude - start.longitude
   );
@@ -108,14 +120,13 @@ function calculateBearing(start, end) {
 
   const x =
     Math.cos(lat1) * Math.sin(lat2) -
-    Math.sin(lat1) * Math.cos(lat2) *
+    Math.sin(lat1) *
+      Math.cos(lat2) *
       Math.cos(longitudeDifference);
 
   return (toDegrees(Math.atan2(y, x)) + 360) % 360;
 }
 
-// Finds a route direction using the route point closest to the
-// last known GPS position.
 function getRouteHeading(location, routeCoordinates) {
   if (
     !location ||
@@ -208,7 +219,10 @@ function getDistanceToTunnel(location, tunnel) {
 }
 
 function createRouteGeoJSON(routeCoordinates) {
-  if (!Array.isArray(routeCoordinates) || routeCoordinates.length < 2) {
+  if (
+    !Array.isArray(routeCoordinates) ||
+    routeCoordinates.length < 2
+  ) {
     return null;
   }
 
@@ -238,7 +252,7 @@ function createRouteGeoJSON(routeCoordinates) {
 }
 
 // --------------------------------------------------
-// ICONS
+// ICON
 // --------------------------------------------------
 
 function Icon({ name, color, size = 22 }) {
@@ -256,6 +270,10 @@ function Icon({ name, color, size = 22 }) {
 
     location:
       'M12 22S4 14.5 4 9A8 8 0 1 1 20 9C20 14.5 12 22 12 22ZM12 12A3 3 0 1 0 12 6A3 3 0 0 0 12 12Z',
+
+    chevronUp: 'M5 15L12 8L19 15',
+
+    chevronDown: 'M5 9L12 16L19 9',
   };
 
   return (
@@ -263,7 +281,7 @@ function Icon({ name, color, size = 22 }) {
       <Path
         d={paths[name] || ''}
         stroke={color}
-        strokeWidth="1.8"
+        strokeWidth="2"
         strokeLinecap="round"
         strokeLinejoin="round"
         fill="none"
@@ -273,7 +291,7 @@ function Icon({ name, color, size = 22 }) {
 }
 
 // --------------------------------------------------
-// TELEMETRY
+// SMALL REUSABLE COMPONENTS
 // --------------------------------------------------
 
 function TelemetryItem({ value, label, color, mutedColor }) {
@@ -290,17 +308,13 @@ function TelemetryItem({ value, label, color, mutedColor }) {
   );
 }
 
-// --------------------------------------------------
-// SENSOR STATUS
-// --------------------------------------------------
-
 function SensorStatus({ title, status, color, colors }) {
   return (
     <View
       style={[
         styles.sensorBox,
         {
-          backgroundColor: colors.card,
+          backgroundColor: colors.cardHigh,
           borderColor: colors.border,
         },
       ]}
@@ -316,13 +330,9 @@ function SensorStatus({ title, status, color, colors }) {
   );
 }
 
-// --------------------------------------------------
-// MAP STYLE SELECTOR
-// --------------------------------------------------
-
 function MapStyleSelector({ selectedStyle, onSelect, colors }) {
   const options = [
-    { id: 'streets', label: 'Streets' },
+    { id: 'streets', label: 'Map' },
     { id: 'satellite', label: 'Satellite' },
     { id: 'hybrid', label: 'Hybrid' },
   ];
@@ -346,7 +356,7 @@ function MapStyleSelector({ selectedStyle, onSelect, colors }) {
             onPress={() => onSelect(option.id)}
             style={[
               styles.mapStyleButton,
-              active && { backgroundColor: colors.cyan },
+              active && { backgroundColor: colors.primary },
             ]}
           >
             <Text
@@ -364,10 +374,6 @@ function MapStyleSelector({ selectedStyle, onSelect, colors }) {
   );
 }
 
-// --------------------------------------------------
-// BOTTOM NAVIGATION ITEM
-// --------------------------------------------------
-
 function BottomNavItem({ icon, label, active, colors, onPress }) {
   return (
     <Pressable
@@ -380,7 +386,7 @@ function BottomNavItem({ icon, label, active, colors, onPress }) {
       <Icon
         name={icon}
         color={active ? colors.primary : colors.muted}
-        size={22}
+        size={21}
       />
 
       <Text
@@ -413,7 +419,7 @@ export default function LiveNavigation({
   const colors = {
     background: themeColors.background,
     surface: themeColors.surface,
-    card: isDark ? '#191F2F' : themeColors.surface,
+    card: isDark ? '#191F2F' : '#FFFFFF',
     cardHigh: themeColors.surfaceSecondary,
     text: themeColors.text,
     muted: themeColors.muted,
@@ -423,7 +429,7 @@ export default function LiveNavigation({
     dr: isDark ? '#FFB690' : '#C76B32',
     red: isDark ? '#DD3739' : '#DC2626',
     border: themeColors.border,
-    buttonText: isDark ? '#003641' : '#FFFFFF',
+    buttonText: '#FFFFFF',
   };
 
   const cameraRef = useRef(null);
@@ -438,7 +444,9 @@ export default function LiveNavigation({
   const destination = routeParams.destination || 'Destination';
 
   const originCoordinates = routeParams.originCoordinates || null;
-  const destinationCoordinates = routeParams.destinationCoordinates || null;
+
+  const destinationCoordinates =
+    routeParams.destinationCoordinates || null;
 
   const routeCoordinates = routeParams.routeCoordinates || [];
 
@@ -449,17 +457,27 @@ export default function LiveNavigation({
 
   const routeDistance = Number(
     routeParams.distanceKm ??
-    routeParams.distance ??
-    0
+      routeParams.distance ??
+      0
   );
 
   const routeDuration = Number(
     routeParams.durationMinutes ??
-    routeParams.duration ??
-    0
+      routeParams.duration ??
+      0
   );
 
   const hasRoute = Boolean(routeGeoJSON);
+
+  // ------------------------------------------------
+  // BOTTOM CARD EXPANSION
+  // ------------------------------------------------
+
+  const [detailsExpanded, setDetailsExpanded] = useState(false);
+
+  const toggleDetails = () => {
+    setDetailsExpanded(previous => !previous);
+  };
 
   // ------------------------------------------------
   // GPS
@@ -499,10 +517,34 @@ export default function LiveNavigation({
 
   const tunnelRequestRef = useRef(false);
 
+  // ------------------------------------------------
+  // DUMMY TUNNEL AND SAFETY TIMER
+  // ------------------------------------------------
+
+  const [dummyTunnel, setDummyTunnel] = useState(null);
+
+  // idle | approaching | inside | overdue | exited
+  const [testStage, setTestStage] = useState('idle');
+
+  const [safetySession, setSafetySession] = useState(null);
+
+  const [remainingSeconds, setRemainingSeconds] = useState(0);
+
+  const testStageRef = useRef('idle');
+
+  const updateTestStage = stage => {
+    testStageRef.current = stage;
+    setTestStage(stage);
+  };
+
+  const dummyTunnelGeoJSON = useMemo(() => {
+    if (!dummyTunnel?.coordinates) return null;
+
+    return createRouteGeoJSON(dummyTunnel.coordinates);
+  }, [dummyTunnel]);
+
   const effectiveGPS = gpsAvailable && !simulatedTunnel;
 
-  // GPS coordinates are frozen during tunnel simulation.
-  // The estimated DR coordinates are used instead.
   const displayCoordinates = simulatedTunnel
     ? drCoordinates || currentCoordinates
     : currentCoordinates;
@@ -539,7 +581,10 @@ export default function LiveNavigation({
   const activeMapStyle = MAP_STYLES[selectedMapStyle];
 
   const initialCenter = currentCoordinates
-    ? [currentCoordinates.longitude, currentCoordinates.latitude]
+    ? [
+        currentCoordinates.longitude,
+        currentCoordinates.latitude,
+      ]
     : destinationCoordinates
       ? [
           Number(destinationCoordinates.longitude),
@@ -583,7 +628,7 @@ export default function LiveNavigation({
   });
 
   // ------------------------------------------------
-  // CHANGE MAP STYLE
+  // MAP STYLE CHANGE
   // ------------------------------------------------
 
   const changeMapStyle = style => {
@@ -642,8 +687,8 @@ export default function LiveNavigation({
           position => {
             if (!mounted) return;
 
-            // Do not replace the frozen GPS position during
-            // simulated tunnel mode.
+            // Do not overwrite the simulated dead-reckoning
+            // position while a tunnel simulation is active.
             if (simulatedTunnel) return;
 
             const coords = position.coords;
@@ -674,7 +719,8 @@ export default function LiveNavigation({
             setGpsAvailable(true);
 
             if (journeyActiveRef.current) {
-              const previous = previousJourneyPositionRef.current;
+              const previous =
+                previousJourneyPositionRef.current;
 
               if (previous) {
                 const moved = calculateDistance(
@@ -686,13 +732,16 @@ export default function LiveNavigation({
 
                 if (moved < 100) {
                   journeyDistanceRef.current += moved;
+
                   setDistanceTravelled(
-                    journeyDistanceRef.current + drDistanceRef.current
+                    journeyDistanceRef.current +
+                      drDistanceRef.current
                   );
                 }
               }
 
-              previousJourneyPositionRef.current = newCoordinates;
+              previousJourneyPositionRef.current =
+                newCoordinates;
             }
           }
         );
@@ -736,9 +785,6 @@ export default function LiveNavigation({
               ? routeHeading
               : 0;
 
-        // Use the last GPS speed when available.
-        // When stationary, use a controlled demo walking speed.
-        // This makes it possible to test the DR display at home.
         const measuredSpeedMps = speed / 3.6;
 
         const speedMps =
@@ -746,9 +792,8 @@ export default function LiveNavigation({
             ? measuredSpeedMps
             : DEMO_WALKING_SPEED_MPS;
 
-        const previousPosition = getDeadReckoningPosition(
-          deadReckoningRef.current
-        );
+        const previousPosition =
+          getDeadReckoningPosition(deadReckoningRef.current);
 
         const nextState = updateDeadReckoning(
           deadReckoningRef.current,
@@ -761,7 +806,8 @@ export default function LiveNavigation({
 
         deadReckoningRef.current = nextState;
 
-        const nextPosition = getDeadReckoningPosition(nextState);
+        const nextPosition =
+          getDeadReckoningPosition(nextState);
 
         if (
           previousPosition &&
@@ -786,7 +832,8 @@ export default function LiveNavigation({
           });
 
           setDistanceTravelled(
-            journeyDistanceRef.current + drDistanceRef.current
+            journeyDistanceRef.current +
+              drDistanceRef.current
           );
         }
 
@@ -797,12 +844,20 @@ export default function LiveNavigation({
           setDrUncertainty(nextPosition.uncertaintyMeters);
         }
       } catch (error) {
-        console.log('Dead reckoning update error:', error.message);
+        console.log(
+          'Dead reckoning update error:',
+          error.message
+        );
       }
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [simulatedTunnel, currentCoordinates, routeCoordinates, speed]);
+  }, [
+    simulatedTunnel,
+    currentCoordinates,
+    routeCoordinates,
+    speed,
+  ]);
 
   // ------------------------------------------------
   // JOURNEY TIMER AND GPS OUTAGE TIME
@@ -816,7 +871,9 @@ export default function LiveNavigation({
 
       if (journeyStartRef.current) {
         setJourneyDuration(
-          Math.floor((now - journeyStartRef.current) / 1000)
+          Math.floor(
+            (now - journeyStartRef.current) / 1000
+          )
         );
       }
 
@@ -831,6 +888,32 @@ export default function LiveNavigation({
 
     return () => clearInterval(timer);
   }, [journeyActive, effectiveGPS]);
+
+  // ------------------------------------------------
+  // DUMMY TUNNEL COUNTDOWN
+  // ------------------------------------------------
+
+  useEffect(() => {
+    if (!safetySession || testStage !== 'inside') {
+      return;
+    }
+
+    const updateCountdown = () => {
+      const remaining = getRemainingSeconds(safetySession);
+
+      setRemainingSeconds(remaining);
+
+      if (remaining <= 0) {
+        updateTestStage('overdue');
+      }
+    };
+
+    updateCountdown();
+
+    const interval = setInterval(updateCountdown, 1000);
+
+    return () => clearInterval(interval);
+  }, [safetySession, testStage]);
 
   // ------------------------------------------------
   // MOTION SENSOR TRACKING
@@ -865,7 +948,9 @@ export default function LiveNavigation({
               if (!mounted) return;
 
               const magnitude = Math.sqrt(
-                data.x ** 2 + data.y ** 2 + data.z ** 2
+                data.x ** 2 +
+                  data.y ** 2 +
+                  data.z ** 2
               );
 
               setSensorValues(previous => ({
@@ -885,7 +970,9 @@ export default function LiveNavigation({
               if (!mounted) return;
 
               const magnitude = Math.sqrt(
-                data.x ** 2 + data.y ** 2 + data.z ** 2
+                data.x ** 2 +
+                  data.y ** 2 +
+                  data.z ** 2
               );
 
               setSensorValues(previous => ({
@@ -905,7 +992,9 @@ export default function LiveNavigation({
               if (!mounted) return;
 
               const magnitude = Math.sqrt(
-                data.x ** 2 + data.y ** 2 + data.z ** 2
+                data.x ** 2 +
+                  data.y ** 2 +
+                  data.z ** 2
               );
 
               setSensorValues(previous => ({
@@ -952,9 +1041,12 @@ export default function LiveNavigation({
     setTunnels([]);
 
     try {
-      console.log('MAPTRIX: Requesting tunnel data from OpenStreetMap...');
+      console.log(
+        'MAPTRIX: Requesting tunnel data from OpenStreetMap...'
+      );
 
-      const results = await fetchTunnelsAlongRoute(routeCoordinates);
+      const results =
+        await fetchTunnelsAlongRoute(routeCoordinates);
 
       setTunnels(results);
 
@@ -967,12 +1059,17 @@ export default function LiveNavigation({
       } else {
         setTunnelStatus('none');
 
-        console.log('MAPTRIX: No mapped tunnels found along this route.');
+        console.log(
+          'MAPTRIX: No mapped tunnels found along this route.'
+        );
       }
     } catch (error) {
       console.log('Tunnel detection error:', error.message);
 
-      setTunnelError(error.message || 'Could not retrieve tunnel data.');
+      setTunnelError(
+        error.message || 'Could not retrieve tunnel data.'
+      );
+
       setTunnelStatus('error');
     } finally {
       setTunnelLoading(false);
@@ -981,7 +1078,7 @@ export default function LiveNavigation({
   };
 
   // ------------------------------------------------
-  // TUNNEL SIMULATION / DEAD RECKONING INITIALIZATION
+  // EXISTING MANUAL TUNNEL / DEAD RECKONING DEMO
   // ------------------------------------------------
 
   const toggleTunnelSimulation = () => {
@@ -989,7 +1086,7 @@ export default function LiveNavigation({
       if (!currentCoordinates) {
         Alert.alert(
           'Location unavailable',
-          'Wait until Maptrix receives your GPS location before starting the tunnel demonstration.'
+          'Wait until MAPTRIX receives your GPS location before starting the tunnel demonstration.'
         );
         return;
       }
@@ -1032,6 +1129,7 @@ export default function LiveNavigation({
         });
 
         setDrDistance(0);
+
         setDrUncertainty(
           initialPosition.uncertaintyMeters || 0
         );
@@ -1043,7 +1141,10 @@ export default function LiveNavigation({
           'GPS positioning is now simulated as unavailable. MAPTRIX will estimate your position using dead reckoning.'
         );
       } catch (error) {
-        console.log('DR initialization error:', error.message);
+        console.log(
+          'DR initialization error:',
+          error.message
+        );
 
         Alert.alert(
           'Could not start dead reckoning',
@@ -1064,6 +1165,292 @@ export default function LiveNavigation({
         'Tunnel simulation ended',
         'GPS mode has been restored. Waiting for the next GPS update.'
       );
+    }
+  };
+
+  // ------------------------------------------------
+  // CREATE DUMMY TUNNEL
+  // ------------------------------------------------
+
+  const createTestTunnel = () => {
+    if (!hasRoute) {
+      Alert.alert(
+        'Route required',
+        'Please select a route in Route Preview before creating the dummy tunnel.'
+      );
+      return;
+    }
+
+    if (journeyActive) {
+      Alert.alert(
+        'Journey already active',
+        'For this test, please end the current journey before creating the dummy tunnel.'
+      );
+      return;
+    }
+
+    if (simulatedTunnel) {
+      Alert.alert(
+        'Simulation already active',
+        'Please exit the current tunnel simulation before creating a dummy tunnel.'
+      );
+      return;
+    }
+
+    try {
+      const generatedTunnel = createDummyTunnel(
+        routeCoordinates,
+        DUMMY_TUNNEL_LENGTH_METERS
+      );
+
+      setDummyTunnel(generatedTunnel);
+      setSafetySession(null);
+      setRemainingSeconds(0);
+
+      updateTestStage('approaching');
+
+      setDetailsExpanded(true);
+
+      cameraRef.current?.easeTo({
+        center: [
+          generatedTunnel.entrance[1],
+          generatedTunnel.entrance[0],
+        ],
+        zoom: 16,
+        duration: 1000,
+      });
+
+      Alert.alert(
+        'Dummy tunnel created',
+        'MAPTRIX has placed a test tunnel around the middle of your selected route. Press Enter Dummy Tunnel to begin the timer test.'
+      );
+    } catch (error) {
+      console.log('Dummy tunnel creation error:', error.message);
+
+      Alert.alert(
+        'Could not create dummy tunnel',
+        error.message ||
+          'Please check your route coordinates and try again.'
+      );
+    }
+  };
+
+  // ------------------------------------------------
+  // ENTER DUMMY TUNNEL
+  // ------------------------------------------------
+
+  const enterDummyTunnel = () => {
+    if (!dummyTunnel) {
+      Alert.alert(
+        'No dummy tunnel',
+        'Create a dummy tunnel first.'
+      );
+      return;
+    }
+
+    if (testStage !== 'approaching') {
+      return;
+    }
+
+    if (simulatedTunnel) {
+      Alert.alert(
+        'Simulation already active',
+        'Please end the current simulation first.'
+      );
+      return;
+    }
+
+    try {
+      const entrance = {
+        latitude: dummyTunnel.entrance[0],
+        longitude: dummyTunnel.entrance[1],
+      };
+
+      const routeHeading = getRouteHeading(
+        entrance,
+        routeCoordinates
+      );
+
+      const heading =
+        routeHeading !== null ? routeHeading : 0;
+
+      const initialState = initializeDeadReckoning({
+        latitude: entrance.latitude,
+        longitude: entrance.longitude,
+        speedMps: DEMO_WALKING_SPEED_MPS,
+        headingDegrees: heading,
+        timestamp: Date.now(),
+      });
+
+      deadReckoningRef.current = initialState;
+      drDistanceRef.current = 0;
+
+      const initialPosition =
+        getDeadReckoningPosition(initialState);
+
+      setDrCoordinates({
+        latitude: initialPosition.latitude,
+        longitude: initialPosition.longitude,
+      });
+
+      setDrDistance(0);
+
+      setDrUncertainty(
+        initialPosition.uncertaintyMeters || 0
+      );
+
+      const newSession = createTunnelSafetySession(
+        dummyTunnel,
+        DUMMY_TUNNEL_COUNTDOWN_SECONDS
+      );
+
+      setSafetySession(newSession);
+      setRemainingSeconds(DUMMY_TUNNEL_COUNTDOWN_SECONDS);
+
+      // The countdown starts at the same time as DR simulation.
+      updateTestStage('inside');
+
+      triggerTunnelAlert({
+      event: 'entry',
+      source: 'dummy',
+      tunnelName: 'MAPTRIX Dummy Tunnel',
+      location: {
+        latitude: entrance.latitude,
+        longitude: entrance.longitude,
+      },
+      uncertainty: initialPosition.uncertaintyMeters || 0,
+    }).then(result => {
+      console.log('MAPTRIX dummy entry alert:', result.smsStatus);
+    });
+
+      // Simulate loss of GPS positioning.
+      setSimulatedTunnel(true);
+
+      cameraRef.current?.easeTo({
+        center: [
+          dummyTunnel.entrance[1],
+          dummyTunnel.entrance[0],
+        ],
+        zoom: 16,
+        duration: 800,
+      });
+
+      Alert.alert(
+        'Entered dummy tunnel',
+        'GPS is now simulated as unavailable. Dead reckoning is active and the 30-second safety countdown has started.'
+      );
+    } catch (error) {
+      console.log(
+        'Dummy tunnel entry error:',
+        error.message
+      );
+
+      Alert.alert(
+        'Could not enter dummy tunnel',
+        'Please check the dead reckoning service and try again.'
+      );
+    }
+  };
+
+  // ------------------------------------------------
+  // EXIT DUMMY TUNNEL
+  // ------------------------------------------------
+
+  const exitDummyTunnel = () => {
+    if (
+      testStage !== 'inside' &&
+      testStage !== 'overdue'
+    ) {
+      return;
+    }
+
+    setSimulatedTunnel(false);
+
+    deadReckoningRef.current = null;
+    drDistanceRef.current = 0;
+
+    setDrCoordinates(null);
+    setDrDistance(0);
+    setDrUncertainty(0);
+
+    setSafetySession(null);
+    setRemainingSeconds(0);
+
+    updateTestStage('exited');
+        triggerTunnelAlert({
+      event: 'exit',
+      source: 'dummy',
+      tunnelName: 'MAPTRIX Dummy Tunnel',
+      location: drCoordinates || currentCoordinates,
+      uncertainty: drUncertainty,
+    }).then(result => {
+      console.log('MAPTRIX dummy exit alert:', result.smsStatus);
+    });
+
+    if (dummyTunnel?.exit) {
+      cameraRef.current?.easeTo({
+        center: [
+          dummyTunnel.exit[1],
+          dummyTunnel.exit[0],
+        ],
+        zoom: 16,
+        duration: 800,
+      });
+    }
+
+    Alert.alert(
+      'Dummy tunnel exited',
+      'The safety countdown has stopped. MAPTRIX has restored GPS mode. This was a simulated exit; no SMS was sent.'
+    );
+  };
+
+  // ------------------------------------------------
+  // RESET DUMMY TUNNEL TEST
+  // ------------------------------------------------
+
+  const resetDummyTunnelTest = () => {
+    setSimulatedTunnel(false);
+
+    deadReckoningRef.current = null;
+    drDistanceRef.current = 0;
+
+    setDrCoordinates(null);
+    setDrDistance(0);
+    setDrUncertainty(0);
+
+    setDummyTunnel(null);
+    setSafetySession(null);
+    setRemainingSeconds(0);
+
+    updateTestStage('idle');
+
+    Alert.alert(
+      'Test reset',
+      'The dummy tunnel and countdown have been cleared. You can create another test tunnel.'
+    );
+  };
+
+  // ------------------------------------------------
+  // DUMMY TEST BUTTON HANDLER
+  // ------------------------------------------------
+
+  const handleDummyTunnelAction = () => {
+    if (
+      testStage === 'idle' ||
+      testStage === 'exited' ||
+      testStage === 'overdue'
+    ) {
+      createTestTunnel();
+      return;
+    }
+
+    if (testStage === 'approaching') {
+      enterDummyTunnel();
+      return;
+    }
+
+    if (testStage === 'inside') {
+      exitDummyTunnel();
     }
   };
 
@@ -1092,7 +1479,9 @@ export default function LiveNavigation({
     journeyDistanceRef.current = 0;
     drDistanceRef.current = 0;
 
-    previousJourneyPositionRef.current = currentCoordinates;
+    previousJourneyPositionRef.current =
+      currentCoordinates;
+
     journeySOSRef.current = false;
     gpsOutageSecondsRef.current = 0;
     lastTimerTickRef.current = Date.now();
@@ -1118,7 +1507,10 @@ export default function LiveNavigation({
   // ------------------------------------------------
 
   const endJourney = async () => {
-    if (!journeyActiveRef.current || !journeyStartRef.current) {
+    if (
+      !journeyActiveRef.current ||
+      !journeyStartRef.current
+    ) {
       return;
     }
 
@@ -1128,18 +1520,24 @@ export default function LiveNavigation({
       (endedAt - journeyStartRef.current) / 1000
     );
 
-    const gpsDistanceMeters = journeyDistanceRef.current;
-    const estimatedDistanceMeters = drDistanceRef.current;
+    const gpsDistanceMeters =
+      journeyDistanceRef.current;
+
+    const estimatedDistanceMeters =
+      drDistanceRef.current;
 
     const trip = {
       id: `journey-${endedAt}`,
       title: destination,
       origin,
       destination,
-      startedAt: new Date(journeyStartRef.current).toISOString(),
+      startedAt: new Date(
+        journeyStartRef.current
+      ).toISOString(),
       endedAt: new Date(endedAt).toISOString(),
       durationSeconds,
-      distanceMeters: gpsDistanceMeters + estimatedDistanceMeters,
+      distanceMeters:
+        gpsDistanceMeters + estimatedDistanceMeters,
       gpsDistanceMeters,
       gpsOutageSeconds: gpsOutageSecondsRef.current,
       drDistanceMeters: estimatedDistanceMeters,
@@ -1147,9 +1545,8 @@ export default function LiveNavigation({
     };
 
     try {
-      const existingTripsText = await AsyncStorage.getItem(
-        JOURNEY_STORAGE_KEY
-      );
+      const existingTripsText =
+        await AsyncStorage.getItem(JOURNEY_STORAGE_KEY);
 
       const existingTrips = existingTripsText
         ? JSON.parse(existingTripsText)
@@ -1195,7 +1592,7 @@ export default function LiveNavigation({
   const handleRecenter = () => {
     if (!displayCoordinates) {
       Alert.alert(
-        'Location Unavailable',
+        'Location unavailable',
         'Waiting for your phone GPS location. Please check location permission and GPS settings.'
       );
       return;
@@ -1229,7 +1626,7 @@ export default function LiveNavigation({
   };
 
   // ------------------------------------------------
-  // BOTTOM NAVIGATION
+  // NAVIGATION
   // ------------------------------------------------
 
   const navigateTo = (screen, callback) => {
@@ -1258,15 +1655,41 @@ export default function LiveNavigation({
         ? `±${Math.round(drUncertainty)}m`
         : '--';
 
-  const travelledDisplay = (distanceTravelled / 1000).toFixed(2);
+  const travelledDisplay = (
+    distanceTravelled / 1000
+  ).toFixed(2);
 
   const gpsStatus = effectiveGPS ? 'OK' : 'LOST';
 
   const tunnelDistanceDisplay = nearestTunnel
     ? nearestTunnel.distanceFromVehicle < 1000
       ? `${Math.round(nearestTunnel.distanceFromVehicle)} m`
-      : `${(nearestTunnel.distanceFromVehicle / 1000).toFixed(2)} km`
+      : `${(
+          nearestTunnel.distanceFromVehicle / 1000
+        ).toFixed(2)} km`
     : '--';
+
+  const dummyTestButtonLabel =
+    testStage === 'approaching'
+      ? 'Enter Dummy Tunnel'
+      : testStage === 'inside'
+        ? 'Exit Dummy Tunnel'
+        : testStage === 'overdue'
+          ? 'Create New Test'
+          : testStage === 'exited'
+            ? 'Create New Test'
+            : 'Create Test Tunnel';
+
+  const dummyTestStatusText =
+    testStage === 'approaching'
+      ? 'Dummy tunnel created. Ready to enter.'
+      : testStage === 'inside'
+        ? 'Inside dummy tunnel. Safety timer running.'
+        : testStage === 'overdue'
+          ? 'Safety countdown overdue. Exit confirmation is pending.'
+          : testStage === 'exited'
+            ? 'Tunnel exit simulated successfully.'
+            : 'Create a dummy tunnel to test the safety countdown.';
 
   // ------------------------------------------------
   // UI
@@ -1285,6 +1708,8 @@ export default function LiveNavigation({
         backgroundColor={colors.background}
       />
 
+      {/* FULL-SCREEN MAP */}
+
       <View style={styles.mapArea}>
         {activeMapStyle ? (
           <Map
@@ -1294,7 +1719,7 @@ export default function LiveNavigation({
             logo
             attribution
             compass
-            compassPosition={{ top: 165, right: 12 }}
+            compassPosition={{ top: 100, right: 12 }}
             onDidFinishLoadingMap={() => {
               setMapLoaded(true);
               setMapError(false);
@@ -1338,6 +1763,27 @@ export default function LiveNavigation({
                 />
               </GeoJSONSource>
             )}
+
+            {/* DUMMY TUNNEL MAP LINE */}
+
+            {dummyTunnelGeoJSON && (
+              <GeoJSONSource
+                id="maptrix-dummy-tunnel-source"
+                data={dummyTunnelGeoJSON}
+              >
+                <Layer
+                  id="maptrix-dummy-tunnel-line"
+                  type="line"
+                  paint={{
+                    'line-color': '#F59E0B',
+                    'line-width': 9,
+                    'line-opacity': 0.95,
+                    'line-cap': 'round',
+                    'line-join': 'round',
+                  }}
+                />
+              </GeoJSONSource>
+            )}
           </Map>
         ) : (
           <View
@@ -1346,11 +1792,21 @@ export default function LiveNavigation({
               { backgroundColor: colors.background },
             ]}
           >
-            <Text style={[styles.mapMessageTitle, { color: colors.text }]}>
+            <Text
+              style={[
+                styles.mapMessageTitle,
+                { color: colors.text },
+              ]}
+            >
               MapTiler API key missing
             </Text>
 
-            <Text style={[styles.mapMessageText, { color: colors.muted }]}>
+            <Text
+              style={[
+                styles.mapMessageText,
+                { color: colors.muted },
+              ]}
+            >
               Check EXPO_PUBLIC_MAPTILER_KEY in your .env file.
             </Text>
           </View>
@@ -1365,206 +1821,128 @@ export default function LiveNavigation({
           >
             <ActivityIndicator color={colors.primary} />
 
-            <Text style={[styles.mapLoadingText, { color: colors.text }]}>
-              {mapError ? 'Map failed to load' : 'Loading MAPTRIX map...'}
+            <Text
+              style={[
+                styles.mapLoadingText,
+                { color: colors.text },
+              ]}
+            >
+              {mapError
+                ? 'Map failed to load'
+                : 'Loading MAPTRIX map...'}
             </Text>
 
             {mapError && (
-              <Text style={[styles.mapLoadingHint, { color: colors.muted }]}>
+              <Text
+                style={[
+                  styles.mapLoadingHint,
+                  { color: colors.muted },
+                ]}
+              >
                 Check your internet connection and MapTiler API key.
               </Text>
             )}
           </View>
         )}
 
-        {/* TOP OVERLAY */}
+        {/* TOP FLOATING STATUS */}
 
-        <View style={styles.topOverlay}>
-          <View style={styles.topRow}>
-            <View
-              style={[
-                styles.modeBadge,
-                {
-                  backgroundColor: colors.card,
-                  borderColor: effectiveGPS ? colors.gps : colors.dr,
-                },
-              ]}
-            >
-              <View
-                style={[
-                  styles.statusDot,
-                  {
-                    backgroundColor: effectiveGPS
-                      ? colors.gps
-                      : colors.dr,
-                  },
-                ]}
-              />
-
-              <Text style={[styles.modeText, { color: colors.text }]}>
-                {effectiveGPS
-                  ? 'GPS MODE'
-                  : simulatedTunnel
-                    ? 'DEAD RECKONING MODE'
-                    : 'GPS SIGNAL LOST'}
-              </Text>
-            </View>
-
-            <Pressable
-              onPress={toggleTunnelSimulation}
-              style={[
-                styles.tunnelButton,
-                {
-                  backgroundColor: colors.card,
-                  borderColor: colors.border,
-                },
-              ]}
-            >
-              <Text style={[styles.tunnelText, { color: colors.dr }]}>
-                {simulatedTunnel ? 'Exit Tunnel Demo' : 'Simulate Tunnel'}
-              </Text>
-            </Pressable>
-          </View>
-
-          {/* CURRENT LOCATION */}
-
+        <View style={styles.topFloating}>
           <View
             style={[
-              styles.instructionCard,
+              styles.statusCard,
               {
                 backgroundColor: colors.card,
-                borderColor: colors.border,
+                borderColor: effectiveGPS
+                  ? colors.gps
+                  : colors.dr,
               },
             ]}
           >
             <View
               style={[
-                styles.directionIcon,
-                { backgroundColor: colors.cyan },
+                styles.statusDot,
+                {
+                  backgroundColor: effectiveGPS
+                    ? colors.gps
+                    : colors.dr,
+                },
               ]}
-            >
-              <Icon
-                name="navigation"
-                color={colors.buttonText}
-                size={26}
-              />
-            </View>
+            />
 
-            <View style={styles.instructionText}>
-              <Text style={[styles.instructionTitle, { color: colors.text }]}>
-                {simulatedTunnel
-                  ? 'Estimated Dead Reckoning Position'
-                  : 'Live Location Tracking'}
+            <View style={styles.statusTextContainer}>
+              <Text
+                style={[
+                  styles.statusTitle,
+                  { color: colors.text },
+                ]}
+              >
+                {effectiveGPS
+                  ? 'GPS CONNECTED'
+                  : simulatedTunnel
+                    ? 'DEAD RECKONING ACTIVE'
+                    : 'GPS SIGNAL LOST'}
               </Text>
 
               <Text
                 style={[
-                  styles.instructionSubtitle,
-                  { color: colors.primary },
+                  styles.statusSubtitle,
+                  { color: colors.muted },
                 ]}
               >
-                {displayCoordinates
-                  ? `${displayCoordinates.latitude.toFixed(6)}, ${displayCoordinates.longitude.toFixed(6)}`
-                  : 'Waiting for GPS location...'}
+                {simulatedTunnel
+                  ? `Estimated accuracy ±${Math.round(drUncertainty)} m`
+                  : effectiveGPS
+                    ? 'Live location tracking'
+                    : 'Waiting for GPS signal'}
               </Text>
-
-              {simulatedTunnel && (
-                <Text style={[styles.sensorNote, { color: colors.dr }]}>
-                  Approximate position · Uncertainty ±{Math.round(drUncertainty)} m
-                </Text>
-              )}
             </View>
           </View>
 
-          {/* SELECTED DESTINATION */}
+          {/* ORIGINAL MANUAL DR DEMO */}
 
-          <View
+          <Pressable
+            onPress={toggleTunnelSimulation}
             style={[
-              styles.destinationCard,
+              styles.demoButton,
               {
                 backgroundColor: colors.card,
                 borderColor: colors.border,
               },
             ]}
           >
-            <Text style={[styles.destinationHeading, { color: colors.text }]}>
-              Your Navigation Route
+            <Text
+              style={[
+                styles.demoButtonText,
+                { color: colors.dr },
+              ]}
+            >
+              {simulatedTunnel
+                ? 'Exit DR Demo'
+                : 'Simulate GPS Loss'}
             </Text>
+          </Pressable>
+        </View>
 
-            <View style={styles.routeLocationRow}>
-              <View style={[styles.routeDot, { backgroundColor: colors.gps }]} />
+        {/* MAP STYLE CONTROL */}
 
-              <View style={styles.routeLocationText}>
-                <Text style={[styles.routeLabel, { color: colors.muted }]}>
-                  FROM
-                </Text>
-
-                <Text
-                  numberOfLines={1}
-                  style={[styles.routePlace, { color: colors.text }]}
-                >
-                  {origin}
-                </Text>
-              </View>
-            </View>
-
-            <View style={styles.routeLocationRow}>
-              <View style={[styles.routeDot, { backgroundColor: colors.red }]} />
-
-              <View style={styles.routeLocationText}>
-                <Text style={[styles.routeLabel, { color: colors.muted }]}>
-                  DESTINATION
-                </Text>
-
-                <Text
-                  numberOfLines={2}
-                  style={[styles.routePlace, { color: colors.text }]}
-                >
-                  {destination}
-                </Text>
-              </View>
-            </View>
-
-            {hasRoute ? (
-              <View style={styles.routeSummary}>
-                <Text style={[styles.routeSummaryText, { color: colors.primary }]}>
-                  {routeDistance > 0
-                    ? `${routeDistance.toFixed(2)} km`
-                    : 'Route ready'}
-                </Text>
-
-                <Text style={[styles.routeSummaryText, { color: colors.text }]}>
-                  {routeDuration > 0
-                    ? `Approx. ${Math.round(routeDuration)} min`
-                    : 'Route selected'}
-                </Text>
-              </View>
-            ) : (
-              <Text style={[styles.routeUnavailable, { color: colors.dr }]}>
-                Route details were not received. Return to Route Preview.
-              </Text>
-            )}
-          </View>
-
+        <View style={styles.mapStyleFloating}>
           <MapStyleSelector
             selectedStyle={selectedMapStyle}
             onSelect={changeMapStyle}
             colors={colors}
           />
-
-          {!gpsPermission && (
-            <Text style={[styles.permissionWarning, { color: colors.dr }]}>
-              Location permission is required for live GPS tracking.
-            </Text>
-          )}
         </View>
 
-        {/* FLOATING CONTROLS */}
+        {/* FLOATING SOS AND RECENTER */}
 
         <View style={styles.floatingControls}>
           <Pressable
             onPress={handleSOS}
-            style={[styles.sosButton, { backgroundColor: colors.red }]}
+            style={[
+              styles.sosButton,
+              { backgroundColor: colors.red },
+            ]}
           >
             <Text style={styles.sosText}>SOS</Text>
           </Pressable>
@@ -1579,249 +1957,881 @@ export default function LiveNavigation({
               },
             ]}
           >
-            <Icon name="location" color={colors.primary} size={23} />
+            <Icon
+              name="location"
+              color={colors.primary}
+              size={23}
+            />
           </Pressable>
         </View>
 
-        {/* BOTTOM TELEMETRY */}
+        {/* SINGLE EXPANDABLE BOTTOM CARD */}
 
-        <View style={styles.bottomOverlay}>
-          {/* TUNNEL DETECTION STATUS */}
+        <View
+          style={[
+            styles.bottomCard,
+            {
+              backgroundColor: colors.card,
+              borderColor: colors.border,
+            },
+          ]}
+        >
+          {/* CARD HANDLE AND EXPAND BUTTON */}
 
-          <View
+          <Pressable
+            onPress={toggleDetails}
+            style={styles.expandHeader}
+          >
+            <View
+              style={[
+                styles.dragHandle,
+                { backgroundColor: colors.border },
+              ]}
+            />
+
+            <View style={styles.expandHeaderRow}>
+              <View style={styles.expandHeaderLeft}>
+                <Text
+                  style={[
+                    styles.bottomCardHeading,
+                    { color: colors.text },
+                  ]}
+                >
+                  {journeyActive
+                    ? 'Your journey'
+                    : 'Your route'}
+                </Text>
+
+                <Text
+                  style={[
+                    styles.bottomCardSubheading,
+                    { color: colors.muted },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {journeyActive
+                    ? `In progress · ${formatDuration(journeyDuration)}`
+                    : `${origin}  →  ${destination}`}
+                </Text>
+              </View>
+
+              <View style={styles.expandHeaderRight}>
+                <Text
+                  style={[
+                    styles.expandLabel,
+                    { color: colors.primary },
+                  ]}
+                >
+                  {detailsExpanded ? 'Less' : 'Details'}
+                </Text>
+
+                <Icon
+                  name={
+                    detailsExpanded
+                      ? 'chevronDown'
+                      : 'chevronUp'
+                  }
+                  color={colors.primary}
+                  size={20}
+                />
+              </View>
+            </View>
+          </Pressable>
+
+          {/* ESSENTIAL ROUTE INFORMATION */}
+
+          <View style={styles.routeSummaryRow}>
+            <View style={styles.routeSummaryItem}>
+              <Text
+                style={[
+                  styles.routeSummaryLabel,
+                  { color: colors.muted },
+                ]}
+              >
+                DISTANCE
+              </Text>
+
+              <Text
+                style={[
+                  styles.routeSummaryValue,
+                  { color: colors.text },
+                ]}
+              >
+                {routeDistance > 0
+                  ? `${routeDistance.toFixed(1)} km`
+                  : hasRoute
+                    ? 'Ready'
+                    : '--'}
+              </Text>
+            </View>
+
+            <View
+              style={[
+                styles.summaryDivider,
+                { backgroundColor: colors.border },
+              ]}
+            />
+
+            <View style={styles.routeSummaryItem}>
+              <Text
+                style={[
+                  styles.routeSummaryLabel,
+                  { color: colors.muted },
+                ]}
+              >
+                EST. TIME
+              </Text>
+
+              <Text
+                style={[
+                  styles.routeSummaryValue,
+                  { color: colors.text },
+                ]}
+              >
+                {routeDuration > 0
+                  ? `${Math.round(routeDuration)} min`
+                  : '--'}
+              </Text>
+            </View>
+
+            <View
+              style={[
+                styles.summaryDivider,
+                { backgroundColor: colors.border },
+              ]}
+            />
+
+            <View style={styles.routeSummaryItem}>
+              <Text
+                style={[
+                  styles.routeSummaryLabel,
+                  { color: colors.muted },
+                ]}
+              >
+                TRAVELLED
+              </Text>
+
+              <Text
+                style={[
+                  styles.routeSummaryValue,
+                  { color: colors.primary },
+                ]}
+              >
+                {travelledDisplay} km
+              </Text>
+            </View>
+          </View>
+
+          {/* START / END JOURNEY */}
+
+          <Pressable
+            onPress={
+              journeyActive ? endJourney : startJourney
+            }
             style={[
-              styles.tunnelInfoCard,
+              styles.journeyButton,
               {
-                backgroundColor: colors.card,
-                borderColor: colors.border,
+                backgroundColor: journeyActive
+                  ? colors.red
+                  : colors.primary,
               },
             ]}
           >
-            <View style={styles.tunnelInfoHeader}>
-              <Text style={[styles.tunnelInfoTitle, { color: colors.text }]}>
-                Mapped Tunnel Detection
-              </Text>
+            <Text style={styles.journeyButtonText}>
+              {journeyActive
+                ? 'End Journey'
+                : 'Start Navigation'}
+            </Text>
+          </Pressable>
 
-              {tunnelLoading && (
-                <ActivityIndicator size="small" color={colors.primary} />
-              )}
-            </View>
+          {/* EXPANDABLE DETAILS */}
 
-            {tunnelStatus === 'not_checked' && (
-              <Text style={[styles.tunnelInfoText, { color: colors.muted }]}>
-                Start your journey to check OpenStreetMap for tunnels along your route.
-              </Text>
-            )}
+          {detailsExpanded && (
+            <ScrollView
+              style={styles.expandedContent}
+              contentContainerStyle={styles.expandedContentInner}
+              showsVerticalScrollIndicator={false}
+              nestedScrollEnabled
+            >
+              {/* ROUTE DETAILS */}
 
-            {tunnelStatus === 'loading' && (
-              <Text style={[styles.tunnelInfoText, { color: colors.muted }]}>
-                Searching OpenStreetMap tunnel data...
-              </Text>
-            )}
-
-            {tunnelStatus === 'found' && nearestTunnel && (
-              <>
-                <Text style={[styles.tunnelInfoName, { color: colors.primary }]}>
-                  {nearestTunnel.name}
+              <View
+                style={[
+                  styles.detailSection,
+                  { borderColor: colors.border },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.sectionTitle,
+                    { color: colors.text },
+                  ]}
+                >
+                  Route details
                 </Text>
 
-                <View style={styles.tunnelDistanceRow}>
-                  <Text style={[styles.tunnelInfoText, { color: colors.text }]}>
-                    Distance from your location
-                  </Text>
+                <View style={styles.routePointRow}>
+                  <View
+                    style={[
+                      styles.routePointDot,
+                      { backgroundColor: colors.gps },
+                    ]}
+                  />
 
-                  <Text style={[styles.tunnelDistance, { color: colors.primary }]}>
-                    {tunnelDistanceDisplay}
-                  </Text>
+                  <View style={styles.routePointText}>
+                    <Text
+                      style={[
+                        styles.detailLabel,
+                        { color: colors.muted },
+                      ]}
+                    >
+                      FROM
+                    </Text>
+
+                    <Text
+                      style={[
+                        styles.detailValue,
+                        { color: colors.text },
+                      ]}
+                    >
+                      {origin}
+                    </Text>
+                  </View>
                 </View>
 
-                <Text style={[styles.tunnelInfoText, { color: colors.muted }]}>
-                  {tunnels.length} mapped tunnel section(s) found along your route.
-                </Text>
+                <View style={styles.routePointRow}>
+                  <View
+                    style={[
+                      styles.routePointDot,
+                      { backgroundColor: colors.red },
+                    ]}
+                  />
 
-                {nearestTunnel.distanceFromVehicle <= TUNNEL_ALERT_DISTANCE && (
-                  <Text style={[styles.tunnelApproachText, { color: colors.dr }]}>
-                    You are within 300 metres of a mapped tunnel section.
+                  <View style={styles.routePointText}>
+                    <Text
+                      style={[
+                        styles.detailLabel,
+                        { color: colors.muted },
+                      ]}
+                    >
+                      DESTINATION
+                    </Text>
+
+                    <Text
+                      style={[
+                        styles.detailValue,
+                        { color: colors.text },
+                      ]}
+                    >
+                      {destination}
+                    </Text>
+                  </View>
+                </View>
+
+                {!hasRoute && (
+                  <Text
+                    style={[
+                      styles.warningText,
+                      { color: colors.dr },
+                    ]}
+                  >
+                    Route details were not received. Return to Route Preview.
                   </Text>
                 )}
-              </>
-            )}
+              </View>
 
-            {tunnelStatus === 'found' && !nearestTunnel && (
-              <Text style={[styles.tunnelInfoText, { color: colors.muted }]}>
-                Tunnel data found. Waiting for your location.
-              </Text>
-            )}
+              {/* CURRENT LOCATION */}
 
-            {tunnelStatus === 'none' && (
-              <Text style={[styles.tunnelInfoText, { color: colors.muted }]}>
-                No mapped tunnels were found along this route. This does not guarantee that the route has no tunnels.
-              </Text>
-            )}
-
-            {tunnelStatus === 'error' && (
-              <Text style={[styles.tunnelErrorText, { color: colors.dr }]}>
-                Could not retrieve tunnel data: {tunnelError}
-              </Text>
-            )}
-          </View>
-
-          {/* JOURNEY CONTROL */}
-
-          <View
-            style={[
-              styles.journeyControlCard,
-              {
-                backgroundColor: colors.card,
-                borderColor: colors.border,
-              },
-            ]}
-          >
-            <View style={styles.journeyControlInfo}>
-              <Text style={[styles.journeyTitle, { color: colors.text }]}>
-                {journeyActive ? 'Journey in progress' : 'Journey recording'}
-              </Text>
-
-              <Text style={[styles.journeySubtitle, { color: colors.muted }]}>
-                {journeyActive
-                  ? `Duration: ${formatDuration(journeyDuration)}`
-                  : hasRoute
-                    ? 'Route ready. Start when you are ready.'
-                    : 'Waiting for route details.'}
-              </Text>
-            </View>
-
-            <Pressable
-              onPress={journeyActive ? endJourney : startJourney}
-              style={[
-                styles.journeyButton,
-                {
-                  backgroundColor: journeyActive ? colors.red : colors.gps,
-                },
-              ]}
-            >
-              <Text style={styles.journeyButtonText}>
-                {journeyActive ? 'End Journey' : 'Start Journey'}
-              </Text>
-            </Pressable>
-          </View>
-
-          {/* TELEMETRY */}
-
-          <View
-            style={[
-              styles.telemetryCard,
-              {
-                backgroundColor: colors.card,
-                borderColor: colors.border,
-              },
-            ]}
-          >
-            <TelemetryItem
-              value={speedDisplay}
-              label={simulatedTunnel ? 'km/h · demo' : 'km/h'}
-              color={colors.primary}
-              mutedColor={colors.muted}
-            />
-
-            <View
-              style={[
-                styles.telemetryDivider,
-                { backgroundColor: colors.border },
-              ]}
-            />
-
-            <TelemetryItem
-              value={travelledDisplay}
-              label="km travelled"
-              color={colors.text}
-              mutedColor={colors.muted}
-            />
-
-            <View
-              style={[
-                styles.telemetryDivider,
-                { backgroundColor: colors.border },
-              ]}
-            />
-
-            <TelemetryItem
-              value={accuracyDisplay}
-              label={simulatedTunnel ? 'DR uncertainty' : 'GPS accuracy'}
-              color={simulatedTunnel ? colors.dr : colors.gps}
-              mutedColor={colors.muted}
-            />
-          </View>
-
-          {simulatedTunnel && (
-            <Text style={[styles.drNote, { color: colors.dr }]}>
-              *Demo speed is assumed when GPS speed is unavailable. This is not a sensor-measured walking speed.
-            </Text>
-          )}
-
-          {/* SENSOR STATUS */}
-
-          <View
-            style={[
-              styles.sensorPanel,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.border,
-              },
-            ]}
-          >
-            <View style={styles.sensorHeader}>
-              <Text style={[styles.sensorHeading, { color: colors.muted }]}>
-                Sensor Status
-              </Text>
-
-              <Pressable
-                onPress={() =>
-                  navigateTo('PermissionsSensorStatus', onDiagnostics)
-                }
+              <View
+                style={[
+                  styles.detailSection,
+                  { borderColor: colors.border },
+                ]}
               >
-                <Text style={[styles.diagnosticsText, { color: colors.primary }]}>
-                  Diagnostics
+                <Text
+                  style={[
+                    styles.sectionTitle,
+                    { color: colors.text },
+                  ]}
+                >
+                  Current location
                 </Text>
-              </Pressable>
-            </View>
 
-            <View style={styles.sensorGrid}>
-              <SensorStatus
-                title="GPS"
-                status={gpsStatus}
-                color={effectiveGPS ? colors.gps : colors.dr}
-                colors={colors}
-              />
+                <Text
+                  style={[
+                    styles.coordinateText,
+                    { color: colors.primary },
+                  ]}
+                >
+                  {displayCoordinates
+                    ? `${displayCoordinates.latitude.toFixed(6)}, ${displayCoordinates.longitude.toFixed(6)}`
+                    : 'Waiting for GPS location...'}
+                </Text>
 
-              <SensorStatus
-                title="Accel"
-                status={accelerometerActive ? 'ACTIVE' : 'UNAVAILABLE'}
-                color={accelerometerActive ? colors.gps : colors.muted}
-                colors={colors}
-              />
+                {simulatedTunnel && (
+                  <Text
+                    style={[
+                      styles.warningText,
+                      { color: colors.dr },
+                    ]}
+                  >
+                    Approximate dead reckoning position. Uncertainty: ±
+                    {Math.round(drUncertainty)} m.
+                  </Text>
+                )}
 
-              <SensorStatus
-                title="Gyro"
-                status={gyroscopeActive ? 'ACTIVE' : 'UNAVAILABLE'}
-                color={gyroscopeActive ? colors.gps : colors.muted}
-                colors={colors}
-              />
+                {!gpsPermission && (
+                  <Text
+                    style={[
+                      styles.warningText,
+                      { color: colors.dr },
+                    ]}
+                  >
+                    Location permission is required for live GPS tracking.
+                  </Text>
+                )}
+              </View>
 
-              <SensorStatus
-                title="Mag"
-                status={magnetometerActive ? 'ACTIVE' : 'UNAVAILABLE'}
-                color={magnetometerActive ? colors.gps : colors.muted}
-                colors={colors}
-              />
-            </View>
+              {/* TELEMETRY */}
 
-            <Text style={[styles.sensorNote, { color: colors.muted }]}>
-              Acceleration: {sensorValues.acceleration.toFixed(2)} m/s²
-              {'  '}| Gyro: {sensorValues.rotation.toFixed(2)} rad/s
-              {'  '}| Mag: {sensorValues.magnetic.toFixed(1)} μT
-            </Text>
-          </View>
+              <View
+                style={[
+                  styles.detailSection,
+                  { borderColor: colors.border },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.sectionTitle,
+                    { color: colors.text },
+                  ]}
+                >
+                  Live telemetry
+                </Text>
+
+                <View style={styles.telemetryCard}>
+                  <TelemetryItem
+                    value={speedDisplay}
+                    label={
+                      simulatedTunnel
+                        ? 'km/h · demo'
+                        : 'km/h'
+                    }
+                    color={colors.primary}
+                    mutedColor={colors.muted}
+                  />
+
+                  <View
+                    style={[
+                      styles.telemetryDivider,
+                      { backgroundColor: colors.border },
+                    ]}
+                  />
+
+                  <TelemetryItem
+                    value={travelledDisplay}
+                    label="km travelled"
+                    color={colors.text}
+                    mutedColor={colors.muted}
+                  />
+
+                  <View
+                    style={[
+                      styles.telemetryDivider,
+                      { backgroundColor: colors.border },
+                    ]}
+                  />
+
+                  <TelemetryItem
+                    value={accuracyDisplay}
+                    label={
+                      simulatedTunnel
+                        ? 'DR uncertainty'
+                        : 'GPS accuracy'
+                    }
+                    color={
+                      simulatedTunnel
+                        ? colors.dr
+                        : colors.gps
+                    }
+                    mutedColor={colors.muted}
+                  />
+                </View>
+
+                {simulatedTunnel && (
+                  <Text
+                    style={[
+                      styles.warningText,
+                      { color: colors.dr },
+                    ]}
+                  >
+                    *Demo speed is assumed when GPS speed is unavailable. This is not a sensor-measured walking speed.
+                  </Text>
+                )}
+              </View>
+
+              {/* DUMMY TUNNEL SAFETY TEST */}
+
+              <View
+                style={[
+                  styles.detailSection,
+                  {
+                    borderColor:
+                      testStage === 'overdue'
+                        ? colors.red
+                        : colors.border,
+                  },
+                ]}
+              >
+                <View style={styles.sectionHeaderRow}>
+                  <Text
+                    style={[
+                      styles.sectionTitle,
+                      { color: colors.text },
+                    ]}
+                  >
+                    Dummy Tunnel Safety Test
+                  </Text>
+
+                  <View
+                    style={[
+                      styles.testBadge,
+                      {
+                        backgroundColor:
+                          testStage === 'inside'
+                            ? 'rgba(21,155,85,0.13)'
+                            : testStage === 'overdue'
+                              ? 'rgba(220,38,38,0.13)'
+                              : 'rgba(128,128,128,0.12)',
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.testBadgeText,
+                        {
+                          color:
+                            testStage === 'inside'
+                              ? colors.gps
+                              : testStage === 'overdue'
+                                ? colors.red
+                                : colors.muted,
+                        },
+                      ]}
+                    >
+                      {testStage === 'inside'
+                        ? 'ACTIVE'
+                        : testStage === 'overdue'
+                          ? 'OVERDUE'
+                          : testStage === 'approaching'
+                            ? 'READY'
+                            : testStage === 'exited'
+                              ? 'COMPLETED'
+                              : 'TEST MODE'}
+                    </Text>
+                  </View>
+                </View>
+
+                <Text
+                  style={[
+                    styles.detailDescription,
+                    { color: colors.muted },
+                  ]}
+                >
+                  {dummyTestStatusText}
+                </Text>
+
+                {dummyTunnel && (
+                  <>
+                    <Text
+                      style={[
+                        styles.tunnelName,
+                        { color: colors.primary },
+                      ]}
+                    >
+                      {dummyTunnel.name}
+                    </Text>
+
+                    <Text
+                      style={[
+                        styles.detailDescription,
+                        { color: colors.muted },
+                      ]}
+                    >
+                      Simulated length: {dummyTunnel.lengthMeters} m
+                    </Text>
+                  </>
+                )}
+
+                {(testStage === 'inside' ||
+                  testStage === 'overdue') && (
+                  <View
+                    style={[
+                      styles.countdownCard,
+                      {
+                        backgroundColor:
+                          testStage === 'overdue'
+                            ? 'rgba(220,38,38,0.10)'
+                            : 'rgba(21,155,85,0.10)',
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.countdownLabel,
+                        {
+                          color:
+                            testStage === 'overdue'
+                              ? colors.red
+                              : colors.gps,
+                        },
+                      ]}
+                    >
+                      {testStage === 'overdue'
+                        ? 'SAFETY CONFIRMATION OVERDUE'
+                        : 'EXPECTED TUNNEL EXIT'}
+                    </Text>
+
+                    <Text
+                      style={[
+                        styles.countdownValue,
+                        {
+                          color:
+                            testStage === 'overdue'
+                              ? colors.red
+                              : colors.gps,
+                        },
+                      ]}
+                    >
+                      {formatCountdown(remainingSeconds)}
+                    </Text>
+
+                    <Text
+                      style={[
+                        styles.countdownHint,
+                        { color: colors.muted },
+                      ]}
+                    >
+                      {testStage === 'overdue'
+                        ? 'No exit confirmation was registered before the timer expired.'
+                        : 'The timer is based on elapsed real time.'}
+                    </Text>
+                  </View>
+                )}
+
+                <Pressable
+                  onPress={handleDummyTunnelAction}
+                  disabled={
+                    testStage === 'inside' ||
+                    (testStage === 'approaching' &&
+                      !dummyTunnel)
+                  }
+                  style={[
+                    styles.testActionButton,
+                    {
+                      backgroundColor:
+                        testStage === 'inside'
+                          ? colors.gps
+                          : testStage === 'approaching'
+                            ? colors.primary
+                            : colors.cyan,
+                      opacity:
+                        testStage === 'inside' ? 1 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={styles.testActionText}>
+                    {dummyTestButtonLabel}
+                  </Text>
+                </Pressable>
+
+                {testStage === 'inside' && (
+                  <Pressable
+                    onPress={exitDummyTunnel}
+                    style={[
+                      styles.testActionButton,
+                      { backgroundColor: colors.gps },
+                    ]}
+                  >
+                    <Text style={styles.testActionText}>
+                      Confirm Tunnel Exit
+                    </Text>
+                  </Pressable>
+                )}
+
+                {testStage !== 'idle' && (
+                  <Pressable
+                    onPress={resetDummyTunnelTest}
+                    style={[
+                      styles.resetTestButton,
+                      { borderColor: colors.border },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.resetTestText,
+                        { color: colors.muted },
+                      ]}
+                    >
+                      Reset Test
+                    </Text>
+                  </Pressable>
+                )}
+
+                <Text
+                  style={[
+                    styles.testDisclaimer,
+                    { color: colors.muted },
+                  ]}
+                >
+                  Test mode only. This simulation does not send SMS or contact emergency contacts.
+                </Text>
+              </View>
+
+              {/* REAL MAPPED TUNNEL DETECTION */}
+
+              <View
+                style={[
+                  styles.detailSection,
+                  { borderColor: colors.border },
+                ]}
+              >
+                <View style={styles.sectionHeaderRow}>
+                  <Text
+                    style={[
+                      styles.sectionTitle,
+                      { color: colors.text },
+                    ]}
+                  >
+                    Mapped tunnel detection
+                  </Text>
+
+                  {tunnelLoading && (
+                    <ActivityIndicator
+                      size="small"
+                      color={colors.primary}
+                    />
+                  )}
+                </View>
+
+                {tunnelStatus === 'not_checked' && (
+                  <Text
+                    style={[
+                      styles.detailDescription,
+                      { color: colors.muted },
+                    ]}
+                  >
+                    Start your journey to check OpenStreetMap for tunnels along your route.
+                  </Text>
+                )}
+
+                {tunnelStatus === 'loading' && (
+                  <Text
+                    style={[
+                      styles.detailDescription,
+                      { color: colors.muted },
+                    ]}
+                  >
+                    Searching OpenStreetMap tunnel data...
+                  </Text>
+                )}
+
+                {tunnelStatus === 'found' && nearestTunnel && (
+                  <>
+                    <Text
+                      style={[
+                        styles.tunnelName,
+                        { color: colors.primary },
+                      ]}
+                    >
+                      {nearestTunnel.name}
+                    </Text>
+
+                    <View style={styles.tunnelDistanceRow}>
+                      <Text
+                        style={[
+                          styles.detailDescription,
+                          { color: colors.muted },
+                        ]}
+                      >
+                        Distance from your location
+                      </Text>
+
+                      <Text
+                        style={[
+                          styles.tunnelDistance,
+                          { color: colors.primary },
+                        ]}
+                      >
+                        {tunnelDistanceDisplay}
+                      </Text>
+                    </View>
+
+                    <Text
+                      style={[
+                        styles.detailDescription,
+                        { color: colors.muted },
+                      ]}
+                    >
+                      {tunnels.length} mapped tunnel section(s) found along your route.
+                    </Text>
+
+                    {nearestTunnel.distanceFromVehicle <=
+                      TUNNEL_ALERT_DISTANCE && (
+                      <Text
+                        style={[
+                          styles.warningText,
+                          { color: colors.dr },
+                        ]}
+                      >
+                        You are within 300 metres of a mapped tunnel section.
+                      </Text>
+                    )}
+                  </>
+                )}
+
+                {tunnelStatus === 'found' && !nearestTunnel && (
+                  <Text
+                    style={[
+                      styles.detailDescription,
+                      { color: colors.muted },
+                    ]}
+                  >
+                    Tunnel data found. Waiting for your location.
+                  </Text>
+                )}
+
+                {tunnelStatus === 'none' && (
+                  <Text
+                    style={[
+                      styles.detailDescription,
+                      { color: colors.muted },
+                    ]}
+                  >
+                    No mapped tunnels were found along this route. This does not guarantee that the route has no tunnels.
+                  </Text>
+                )}
+
+                {tunnelStatus === 'error' && (
+                  <Text
+                    style={[
+                      styles.warningText,
+                      { color: colors.dr },
+                    ]}
+                  >
+                    Could not retrieve tunnel data: {tunnelError}
+                  </Text>
+                )}
+              </View>
+
+              {/* SENSOR STATUS */}
+
+              <View
+                style={[
+                  styles.detailSection,
+                  { borderColor: colors.border },
+                ]}
+              >
+                <View style={styles.sectionHeaderRow}>
+                  <Text
+                    style={[
+                      styles.sectionTitle,
+                      { color: colors.text },
+                    ]}
+                  >
+                    Sensor status
+                  </Text>
+
+                  <Pressable
+                    onPress={() =>
+                      navigateTo(
+                        'PermissionsSensorStatus',
+                        onDiagnostics
+                      )
+                    }
+                  >
+                    <Text
+                      style={[
+                        styles.diagnosticsText,
+                        { color: colors.primary },
+                      ]}
+                    >
+                      Diagnostics
+                    </Text>
+                  </Pressable>
+                </View>
+
+                <View style={styles.sensorGrid}>
+                  <SensorStatus
+                    title="GPS"
+                    status={gpsStatus}
+                    color={
+                      effectiveGPS
+                        ? colors.gps
+                        : colors.dr
+                    }
+                    colors={colors}
+                  />
+
+                  <SensorStatus
+                    title="Accel"
+                    status={
+                      accelerometerActive
+                        ? 'ACTIVE'
+                        : 'UNAVAILABLE'
+                    }
+                    color={
+                      accelerometerActive
+                        ? colors.gps
+                        : colors.muted
+                    }
+                    colors={colors}
+                  />
+
+                  <SensorStatus
+                    title="Gyro"
+                    status={
+                      gyroscopeActive
+                        ? 'ACTIVE'
+                        : 'UNAVAILABLE'
+                    }
+                    color={
+                      gyroscopeActive
+                        ? colors.gps
+                        : colors.muted
+                    }
+                    colors={colors}
+                  />
+
+                  <SensorStatus
+                    title="Mag"
+                    status={
+                      magnetometerActive
+                        ? 'ACTIVE'
+                        : 'UNAVAILABLE'
+                    }
+                    color={
+                      magnetometerActive
+                        ? colors.gps
+                        : colors.muted
+                    }
+                    colors={colors}
+                  />
+                </View>
+
+                <Text
+                  style={[
+                    styles.sensorNote,
+                    { color: colors.muted },
+                  ]}
+                >
+                  Acceleration: {sensorValues.acceleration.toFixed(2)} m/s²
+                  {'  '}| Gyro: {sensorValues.rotation.toFixed(2)} rad/s
+                  {'  '}| Mag: {sensorValues.magnetic.toFixed(1)} μT
+                </Text>
+              </View>
+            </ScrollView>
+          )}
         </View>
       </View>
 
@@ -1841,7 +2851,9 @@ export default function LiveNavigation({
           label="Dashboard"
           active={false}
           colors={colors}
-          onPress={() => navigateTo('DriverDashboard', onDashboard)}
+          onPress={() =>
+            navigateTo('DriverDashboard', onDashboard)
+          }
         />
 
         <BottomNavItem
@@ -1857,7 +2869,9 @@ export default function LiveNavigation({
           label="History"
           active={false}
           colors={colors}
-          onPress={() => navigateTo('JourneyHistory', onHistory)}
+          onPress={() =>
+            navigateTo('JourneyHistory', onHistory)
+          }
         />
 
         <BottomNavItem
@@ -1865,7 +2879,9 @@ export default function LiveNavigation({
           label="Profile"
           active={false}
           colors={colors}
-          onPress={() => navigateTo('UserProfile', onProfile)}
+          onPress={() =>
+            navigateTo('UserProfile', onProfile)
+          }
         />
       </View>
     </SafeAreaView>
@@ -1883,7 +2899,7 @@ const styles = StyleSheet.create({
 
   mapArea: {
     flex: 1,
-    minHeight: 580,
+    position: 'relative',
     overflow: 'hidden',
   },
 
@@ -1907,7 +2923,7 @@ const styles = StyleSheet.create({
 
   mapLoading: {
     position: 'absolute',
-    top: '42%',
+    top: '40%',
     alignSelf: 'center',
     alignItems: 'center',
     padding: 16,
@@ -1926,184 +2942,110 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
 
-  topOverlay: {
-    position: 'absolute',
-    top: 8,
-    left: 10,
-    right: 10,
-    gap: 7,
-    zIndex: 3,
-  },
+  // TOP STATUS
 
-  topRow: {
+  topFloating: {
+    position: 'absolute',
+    top: 10,
+    left: 12,
+    right: 12,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 6,
+    gap: 8,
+    zIndex: 3,
   },
 
-  modeBadge: {
+  statusCard: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
-    paddingHorizontal: 11,
-    paddingVertical: 8,
-    borderRadius: 20,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 14,
     borderWidth: 1,
+    gap: 9,
+    elevation: 4,
   },
 
   statusDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 5,
-  },
-
-  modeText: {
-    fontSize: 10,
-    fontWeight: '700',
-  },
-
-  tunnelButton: {
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: 20,
-    borderWidth: 1,
-  },
-
-  tunnelText: {
-    fontSize: 10,
-    fontWeight: '600',
-  },
-
-  instructionCard: {
-    borderRadius: 10,
-    borderWidth: 1,
-    padding: 10,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-
-  directionIcon: {
-    width: 40,
-    height: 40,
-    borderRadius: 8,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  instructionText: {
-    flex: 1,
-    gap: 4,
-  },
-
-  instructionTitle: {
-    fontSize: 14,
-    fontWeight: '700',
-  },
-
-  instructionSubtitle: {
-    fontSize: 10,
-    fontFamily: 'monospace',
-  },
-
-  destinationCard: {
-    borderRadius: 10,
-    borderWidth: 1,
-    padding: 10,
-    gap: 8,
-  },
-
-  destinationHeading: {
-    fontSize: 12,
-    fontWeight: '700',
-  },
-
-  routeLocationRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 9,
-  },
-
-  routeDot: {
     width: 9,
     height: 9,
     borderRadius: 5,
   },
 
-  routeLocationText: {
+  statusTextContainer: {
     flex: 1,
-    gap: 2,
+    gap: 3,
   },
 
-  routeLabel: {
-    fontSize: 8,
+  statusTitle: {
+    fontSize: 10,
+    fontWeight: '800',
+  },
+
+  statusSubtitle: {
+    fontSize: 9,
+  },
+
+  demoButton: {
+    paddingHorizontal: 11,
+    paddingVertical: 11,
+    borderRadius: 14,
+    borderWidth: 1,
+    elevation: 4,
+  },
+
+  demoButtonText: {
+    fontSize: 9,
     fontWeight: '700',
   },
 
-  routePlace: {
-    fontSize: 11,
-    fontWeight: '600',
-  },
+  // MAP STYLE
 
-  routeSummary: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    flexWrap: 'wrap',
-    gap: 5,
-    marginTop: 3,
-  },
-
-  routeSummaryText: {
-    fontSize: 10,
-    fontWeight: '700',
-  },
-
-  routeUnavailable: {
-    fontSize: 10,
-    fontWeight: '600',
+  mapStyleFloating: {
+    position: 'absolute',
+    top: 70,
+    left: 12,
+    zIndex: 2,
   },
 
   mapStyleSelector: {
     flexDirection: 'row',
     alignItems: 'center',
-    alignSelf: 'center',
-    borderRadius: 25,
+    borderRadius: 22,
     borderWidth: 1,
-    padding: 4,
-    gap: 4,
-    elevation: 5,
+    padding: 3,
+    gap: 3,
+    elevation: 4,
   },
 
   mapStyleButton: {
-    paddingHorizontal: 13,
-    paddingVertical: 8,
-    borderRadius: 20,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 18,
     alignItems: 'center',
     justifyContent: 'center',
   },
 
   mapStyleText: {
-    fontSize: 10,
+    fontSize: 9,
     fontWeight: '700',
   },
 
-  permissionWarning: {
-    fontSize: 11,
-    paddingHorizontal: 4,
-  },
+  // FLOATING BUTTONS
 
   floatingControls: {
     position: 'absolute',
-    right: 12,
-    top: '44%',
-    gap: 9,
-    zIndex: 2,
+    right: 13,
+    bottom: 245,
+    gap: 10,
+    zIndex: 3,
   },
 
   sosButton: {
-    width: 46,
-    height: 46,
+    width: 48,
+    height: 48,
     borderRadius: 25,
     alignItems: 'center',
     justifyContent: 'center',
@@ -2126,40 +3068,230 @@ const styles = StyleSheet.create({
     elevation: 5,
   },
 
-  bottomOverlay: {
+  // SINGLE BOTTOM CARD
+
+  bottomCard: {
     position: 'absolute',
+    left: 8,
+    right: 8,
     bottom: 8,
-    left: 9,
-    right: 9,
-    gap: 7,
-  },
-
-  tunnelInfoCard: {
-    borderRadius: 9,
+    borderRadius: 20,
     borderWidth: 1,
-    padding: 9,
-    gap: 5,
+    paddingHorizontal: 13,
+    paddingBottom: 12,
+    paddingTop: 7,
+    elevation: 8,
+    shadowColor: '#000000',
+    shadowOpacity: 0.15,
+    shadowRadius: 8,
+    shadowOffset: {
+      width: 0,
+      height: 3,
+    },
+    zIndex: 4,
   },
 
-  tunnelInfoHeader: {
+  expandHeader: {
+    paddingBottom: 9,
+  },
+
+  dragHandle: {
+    width: 38,
+    height: 4,
+    borderRadius: 3,
+    alignSelf: 'center',
+    marginBottom: 10,
+  },
+
+  expandHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
 
-  tunnelInfoTitle: {
-    fontSize: 11,
+  expandHeaderLeft: {
+    flex: 1,
+    gap: 3,
+  },
+
+  bottomCardHeading: {
+    fontSize: 15,
+    fontWeight: '800',
+  },
+
+  bottomCardSubheading: {
+    fontSize: 10,
+  },
+
+  expandHeaderRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingLeft: 8,
+  },
+
+  expandLabel: {
+    fontSize: 10,
     fontWeight: '700',
   },
 
-  tunnelInfoName: {
-    fontSize: 11,
+  // ROUTE SUMMARY
+
+  routeSummaryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingVertical: 10,
+    marginBottom: 10,
+    borderRadius: 12,
+    backgroundColor: 'rgba(128,128,128,0.07)',
+  },
+
+  routeSummaryItem: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 4,
+  },
+
+  routeSummaryLabel: {
+    fontSize: 8,
     fontWeight: '700',
   },
 
-  tunnelInfoText: {
+  routeSummaryValue: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
+
+  summaryDivider: {
+    width: 1,
+    height: 27,
+  },
+
+  // JOURNEY BUTTON
+
+  journeyButton: {
+    width: '100%',
+    minHeight: 45,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  journeyButtonText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+
+  // EXPANDED CONTENT
+
+  expandedContent: {
+    maxHeight: 340,
+    marginTop: 10,
+  },
+
+  expandedContentInner: {
+    paddingBottom: 5,
+    gap: 10,
+  },
+
+  detailSection: {
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 11,
+    gap: 9,
+  },
+
+  sectionTitle: {
+    fontSize: 12,
+    fontWeight: '800',
+  },
+
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+
+  routePointRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+  },
+
+  routePointDot: {
+    width: 9,
+    height: 9,
+    borderRadius: 5,
+  },
+
+  routePointText: {
+    flex: 1,
+    gap: 2,
+  },
+
+  detailLabel: {
+    fontSize: 8,
+    fontWeight: '700',
+  },
+
+  detailValue: {
+    fontSize: 11,
+    fontWeight: '600',
+  },
+
+  coordinateText: {
+    fontSize: 11,
+    fontFamily: 'monospace',
+  },
+
+  detailDescription: {
+    fontSize: 10,
+    lineHeight: 15,
+  },
+
+  warningText: {
     fontSize: 9,
-    lineHeight: 13,
+    lineHeight: 14,
+    fontWeight: '600',
+  },
+
+  // TELEMETRY
+
+  telemetryCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 10,
+    paddingVertical: 10,
+    backgroundColor: 'rgba(128,128,128,0.07)',
+  },
+
+  telemetryItem: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 3,
+  },
+
+  telemetryValue: {
+    fontSize: 20,
+    fontWeight: '800',
+  },
+
+  telemetryLabel: {
+    fontSize: 8,
+  },
+
+  telemetryDivider: {
+    width: 1,
+    height: 30,
+  },
+
+  // TUNNEL DETAILS
+
+  tunnelName: {
+    fontSize: 12,
+    fontWeight: '800',
   },
 
   tunnelDistanceRow: {
@@ -2174,109 +3306,82 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
 
-  tunnelApproachText: {
-    fontSize: 9,
-    fontWeight: '700',
+  // DUMMY TUNNEL TEST
+
+  testBadge: {
+    borderRadius: 20,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
   },
 
-  tunnelErrorText: {
-    fontSize: 9,
-    lineHeight: 13,
+  testBadgeText: {
+    fontSize: 8,
+    fontWeight: '800',
   },
 
-  journeyControlCard: {
-    borderRadius: 9,
-    borderWidth: 1,
-    padding: 9,
-    flexDirection: 'row',
+  countdownCard: {
+    borderRadius: 11,
+    padding: 12,
     alignItems: 'center',
-    gap: 8,
+    gap: 5,
   },
 
-  journeyControlInfo: {
-    flex: 1,
-    gap: 3,
-  },
-
-  journeyTitle: {
-    fontSize: 12,
-    fontWeight: '700',
-  },
-
-  journeySubtitle: {
+  countdownLabel: {
     fontSize: 9,
+    fontWeight: '800',
+    textAlign: 'center',
   },
 
-  journeyButton: {
-    minWidth: 95,
+  countdownValue: {
+    fontSize: 36,
+    fontWeight: '900',
+    fontVariant: ['tabular-nums'],
+  },
+
+  countdownHint: {
+    fontSize: 9,
+    lineHeight: 14,
+    textAlign: 'center',
+  },
+
+  testActionButton: {
+    minHeight: 42,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
     paddingHorizontal: 10,
-    paddingVertical: 10,
-    borderRadius: 7,
+  },
+
+  testActionText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+
+  resetTestButton: {
+    minHeight: 36,
+    borderWidth: 1,
+    borderRadius: 9,
     alignItems: 'center',
     justifyContent: 'center',
   },
 
-  journeyButtonText: {
-    color: '#FFFFFF',
+  resetTestText: {
     fontSize: 10,
     fontWeight: '700',
   },
 
-  telemetryCard: {
-    borderRadius: 9,
-    borderWidth: 1,
-    paddingVertical: 9,
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-
-  telemetryItem: {
-    flex: 1,
-    alignItems: 'center',
-    gap: 3,
-  },
-
-  telemetryValue: {
-    fontSize: 22,
-    fontWeight: '700',
-  },
-
-  telemetryLabel: {
+  testDisclaimer: {
     fontSize: 9,
-  },
-
-  telemetryDivider: {
-    width: 1,
-    height: 32,
-  },
-
-  drNote: {
-    fontSize: 8,
+    lineHeight: 14,
     textAlign: 'center',
-    paddingHorizontal: 5,
   },
 
-  sensorPanel: {
-    borderRadius: 9,
-    borderWidth: 1,
-    padding: 8,
-    gap: 7,
-  },
-
-  sensorHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-
-  sensorHeading: {
-    fontSize: 10,
-    fontWeight: '600',
-  },
+  // SENSOR DETAILS
 
   diagnosticsText: {
-    fontSize: 9,
-    fontWeight: '600',
+    fontSize: 10,
+    fontWeight: '700',
   },
 
   sensorGrid: {
@@ -2287,28 +3392,30 @@ const styles = StyleSheet.create({
   sensorBox: {
     flex: 1,
     minWidth: 0,
-    paddingVertical: 7,
+    paddingVertical: 8,
     paddingHorizontal: 2,
     alignItems: 'center',
-    borderRadius: 5,
+    borderRadius: 7,
     borderWidth: 1,
     gap: 4,
   },
 
   sensorTitle: {
     fontSize: 9,
-    fontWeight: '600',
+    fontWeight: '700',
   },
 
   sensorStatus: {
     fontSize: 8,
-    fontWeight: '700',
+    fontWeight: '800',
   },
 
   sensorNote: {
     fontSize: 8,
-    lineHeight: 12,
+    lineHeight: 13,
   },
+
+  // BOTTOM NAVIGATION
 
   bottomNav: {
     minHeight: 64,

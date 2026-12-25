@@ -13,19 +13,24 @@ import {
   KeyboardAvoidingView,
   Platform,
   useWindowDimensions,
+  ActivityIndicator,
 } from 'react-native';
 
 import { SafeAreaView } from 'react-native-safe-area-context';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTheme } from '../context/ThemeContext.jsx';
+
+const EMERGENCY_CONTACT_KEY = '@maptrix/emergency_contact';
 
 export default function EmergencyContactRegistration({ navigation }) {
   const { isDark, colors: themeColors } = useTheme();
   const { width } = useWindowDimensions();
 
-  const [name, setName] = useState('Priya Mehta');
-  const [phone, setPhone] = useState('+91 98450 11223');
-  const [relationship, setRelationship] = useState('Spouse / Primary Contact');
+  const [name, setName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [relationship, setRelationship] = useState('');
   const [includeUncertainty, setIncludeUncertainty] = useState(true);
+  const [saving, setSaving] = useState(false);
 
   const colors = {
     bg: themeColors.background,
@@ -41,9 +46,10 @@ export default function EmergencyContactRegistration({ navigation }) {
 
   const compact = width < 360;
 
-  // SAVE CONTACT
+  // SAVE CONTACT PERMANENTLY
+  const saveContact = async () => {
+    if (saving) return;
 
-  const saveContact = () => {
     if (!name.trim()) {
       Alert.alert('Missing name', 'Please enter the contact name.');
       return;
@@ -51,8 +57,11 @@ export default function EmergencyContactRegistration({ navigation }) {
 
     const digits = phone.replace(/\D/g, '');
 
-    if (digits.length < 10) {
-      Alert.alert('Invalid number', 'Please enter a valid mobile number.');
+    if (digits.length < 10 || digits.length > 15) {
+      Alert.alert(
+        'Invalid number',
+        'Please enter a valid mobile number.'
+      );
       return;
     }
 
@@ -64,20 +73,51 @@ export default function EmergencyContactRegistration({ navigation }) {
       return;
     }
 
-    Alert.alert(
-      'Contact saved',
-      `${name} has been added as your emergency contact.`,
-      [
-        {
-          text: 'OK',
-          onPress: () => navigation.goBack(),
-        },
-      ]
-    );
+    const contact = {
+      name: name.trim(),
+      phone: phone.trim(),
+      relationship: relationship.trim(),
+      includeUncertainty,
+      updatedAt: new Date().toISOString(),
+    };
+
+    try {
+      setSaving(true);
+
+      // Store the contact on the device.
+      await AsyncStorage.setItem(
+        EMERGENCY_CONTACT_KEY,
+        JSON.stringify(contact)
+      );
+
+      console.log('MAPTRIX: Emergency contact saved:', contact);
+
+      Alert.alert(
+        'Contact saved successfully',
+        `${contact.name} has been registered as your emergency contact.`,
+        [
+          {
+            text: 'OK',
+            onPress: () => navigation.goBack(),
+          },
+        ]
+      );
+    } catch (error) {
+      console.log(
+        'MAPTRIX: Error saving emergency contact:',
+        error
+      );
+
+      Alert.alert(
+        'Unable to save contact',
+        'Something went wrong while saving the emergency contact. Please try again.'
+      );
+    } finally {
+      setSaving(false);
+    }
   };
 
   // INPUT FIELD
-
   const renderField = ({
     label,
     value,
@@ -112,6 +152,7 @@ export default function EmergencyContactRegistration({ navigation }) {
           placeholder={placeholder}
           placeholderTextColor={colors.muted}
           keyboardType={keyboardType || 'default'}
+          autoCapitalize="words"
           style={[
             styles.input,
             { color: colors.text },
@@ -137,7 +178,6 @@ export default function EmergencyContactRegistration({ navigation }) {
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
         {/* HEADER */}
-
         <View
           style={[
             styles.header,
@@ -173,7 +213,6 @@ export default function EmergencyContactRegistration({ navigation }) {
         </View>
 
         {/* SCROLLABLE FORM */}
-
         <ScrollView
           style={styles.scroll}
           showsVerticalScrollIndicator={false}
@@ -197,7 +236,7 @@ export default function EmergencyContactRegistration({ navigation }) {
             onChangeText: setPhone,
             keyboardType: 'phone-pad',
             icon: '☎',
-            placeholder: '+91',
+            placeholder: '+91 98765 43210',
           })}
 
           <Text style={[styles.helperText, { color: colors.muted }]}>
@@ -212,9 +251,10 @@ export default function EmergencyContactRegistration({ navigation }) {
           })}
 
           {/* UNCERTAINTY RADIUS TOGGLE */}
-
           <Pressable
-            onPress={() => setIncludeUncertainty(!includeUncertainty)}
+            onPress={() =>
+              setIncludeUncertainty(previous => !previous)
+            }
             style={[
               styles.toggleCard,
               {
@@ -256,7 +296,6 @@ export default function EmergencyContactRegistration({ navigation }) {
           </Pressable>
 
           {/* INFORMATION CARD */}
-
           <View
             style={[
               styles.infoCard,
@@ -278,7 +317,6 @@ export default function EmergencyContactRegistration({ navigation }) {
         </ScrollView>
 
         {/* SAVE BUTTON */}
-
         <View
           style={[
             styles.footer,
@@ -290,11 +328,19 @@ export default function EmergencyContactRegistration({ navigation }) {
         >
           <Pressable
             onPress={saveContact}
-            style={styles.saveButton}
+            disabled={saving}
+            style={[
+              styles.saveButton,
+              saving && { opacity: 0.7 },
+            ]}
           >
-            <Text style={styles.saveButtonText}>
-              ✓  Save Emergency Contact
-            </Text>
+            {saving ? (
+              <ActivityIndicator color="#005A6C" />
+            ) : (
+              <Text style={styles.saveButtonText}>
+                ✓  Save Emergency Contact
+              </Text>
+            )}
           </Pressable>
         </View>
       </KeyboardAvoidingView>
@@ -303,7 +349,6 @@ export default function EmergencyContactRegistration({ navigation }) {
 }
 
 // STYLES
-
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,

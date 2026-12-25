@@ -1,4 +1,3 @@
-
 const OVERPASS_SERVERS = [
   'https://overpass-api.de/api/interpreter',
   'https://overpass.kumi.systems/api/interpreter',
@@ -11,8 +10,8 @@ const ROUTE_BUFFER = 0.005;
 // Maximum distance between a tunnel and the selected route.
 const ROUTE_MATCH_DISTANCE = 60;
 
-// Maximum time allowed for one server request.
-const REQUEST_TIMEOUT = 30000;
+// Maximum time allowed for one request.
+const REQUEST_TIMEOUT = 20000;
 
 function toRadians(value) {
   return (value * Math.PI) / 180;
@@ -41,6 +40,7 @@ function calculateDistance(lat1, lon1, lat2, lon2) {
 // Coordinates are supplied as [latitude, longitude].
 function distanceToSegment(point, start, end) {
   const latitudeScale = 111320;
+
   const longitudeScale =
     111320 * Math.cos(toRadians(point[0]));
 
@@ -136,7 +136,55 @@ function isValidRoute(routeCoordinates) {
   );
 }
 
-async function requestTunnelData(server, query) {
+// Safely read and validate an Overpass response.
+async function parseOverpassResponse(response) {
+  const responseText = await response.text();
+
+  if (!response.ok) {
+    throw new Error(
+      `HTTP ${response.status}: ${
+        responseText.slice(0, 150) || 'Request rejected'
+      }`
+    );
+  }
+
+  if (!responseText || !responseText.trim()) {
+    throw new Error('The server returned an empty response.');
+  }
+
+  const trimmedResponse = responseText.trim();
+
+  // Overpass should return JSON, not an HTML error page.
+  if (
+    trimmedResponse.startsWith('<') ||
+    trimmedResponse.toLowerCase().startsWith('<!doctype')
+  ) {
+    throw new Error(
+      'The server returned an HTML error page instead of JSON.'
+    );
+  }
+
+  let data;
+
+  try {
+    data = JSON.parse(trimmedResponse);
+  } catch (error) {
+    throw new Error(
+      'The server response was not valid JSON.'
+    );
+  }
+
+  if (!data || !Array.isArray(data.elements)) {
+    throw new Error(
+      'Invalid tunnel data received from OpenStreetMap.'
+    );
+  }
+
+  return data;
+}
+
+// Make one request with a timeout.
+async function fetchWithTimeout(url, options = {}) {
   const controller = new AbortController();
 
   const timeout = setTimeout(() => {
@@ -144,38 +192,91 @@ async function requestTunnelData(server, query) {
   }, REQUEST_TIMEOUT);
 
   try {
-    const response = await fetch(server, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type':
-          'application/x-www-form-urlencoded;charset=UTF-8',
-      },
-      body: `data=${encodeURIComponent(query)}`,
+    return await fetch(url, {
+      ...options,
       signal: controller.signal,
     });
-
-    if (!response.ok) {
-      throw new Error(
-        `Server returned HTTP ${response.status}`
-      );
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      throw new Error('Request timed out.');
     }
 
-    const data = await response.json();
-
-    if (!data || !Array.isArray(data.elements)) {
-      throw new Error(
-        'Invalid tunnel data received from OpenStreetMap.'
-      );
-    }
-
-    return data;
+    throw error;
   } finally {
     clearTimeout(timeout);
   }
 }
 
-export async function fetchTunnelsAlongRoute(routeCoordinates) {
+// Try POST first, then GET if POST fails.
+async function requestTunnelData(server, query) {
+  const errors = [];
+
+  // Attempt 1: POST request.
+  try {
+    console.log(
+      `MAPTRIX: Trying POST request: ${server}`
+    );
+
+    const response = await fetchWithTimeout(server, {
+      method: 'POST',
+
+      headers: {
+        Accept: 'application/json',
+        'Content-Type':
+          'application/x-www-form-urlencoded;charset=UTF-8',
+      },
+
+      body: `data=${encodeURIComponent(query)}`,
+    });
+
+    return await parseOverpassResponse(response);
+  } catch (error) {
+    const message =
+      error.message || 'Unknown POST request error';
+
+    console.log(
+      `MAPTRIX: POST request failed: ${message}`
+    );
+
+    errors.push(`POST: ${message}`);
+  }
+
+  // Attempt 2: GET request.
+  try {
+    console.log(
+      `MAPTRIX: Trying GET request: ${server}`
+    );
+
+    const url =
+      `${server}?data=${encodeURIComponent(query)}`;
+
+    const response = await fetchWithTimeout(url, {
+      method: 'GET',
+
+      headers: {
+        Accept: 'application/json',
+      },
+    });
+
+    return await parseOverpassResponse(response);
+  } catch (error) {
+    const message =
+      error.message || 'Unknown GET request error';
+
+    console.log(
+      `MAPTRIX: GET request failed: ${message}`
+    );
+
+    errors.push(`GET: ${message}`);
+  }
+
+  throw new Error(errors.join(' | '));
+}
+
+// Main exported function.
+export async function fetchTunnelsAlongRoute(
+  routeCoordinates
+) {
   if (!isValidRoute(routeCoordinates)) {
     throw new Error(
       'A valid navigation route is required.'
@@ -205,9 +306,10 @@ export async function fetchTunnelsAlongRoute(routeCoordinates) {
   `;
 
   let data = null;
+
   const serverErrors = [];
 
-  // Try each Overpass server until one succeeds.
+  // Try each Overpass server.
   for (const server of OVERPASS_SERVERS) {
     try {
       console.log(
@@ -223,26 +325,31 @@ export async function fetchTunnelsAlongRoute(routeCoordinates) {
       break;
     } catch (error) {
       const message =
-        error.name === 'AbortError'
-          ? 'Request timed out'
-          : error.message || 'Unknown request error';
+        error.message || 'Unknown request error';
 
       console.log(
         `MAPTRIX: Overpass server failed: ${message}`
       );
 
-      serverErrors.push(message);
+      serverErrors.push(
+        `${server}: ${message}`
+      );
     }
   }
 
   if (!data) {
     throw new Error(
-      `Could not retrieve tunnel data from OpenStreetMap. ` +
+      'Could not retrieve tunnel data from OpenStreetMap. ' +
       `Tried ${OVERPASS_SERVERS.length} servers. ` +
-      `Last error: ${serverErrors[serverErrors.length - 1]}`
+      'POST and GET requests were attempted. ' +
+      `Last error: ${
+        serverErrors[serverErrors.length - 1] ||
+        'Unknown error'
+      }`
     );
   }
 
+  // Process received tunnel information.
   const tunnels = data.elements
     .filter(
       element =>
@@ -258,6 +365,7 @@ export async function fetchTunnelsAlongRoute(routeCoordinates) {
 
       let minimumRouteDistance = Infinity;
 
+      // Check every tunnel point against the route.
       for (const point of coordinates) {
         const distance = distanceToRoute(
           point,
@@ -272,11 +380,19 @@ export async function fetchTunnelsAlongRoute(routeCoordinates) {
 
       return {
         id: element.id,
-        name: element.tags?.name || 'Unnamed tunnel',
-        tunnelType: element.tags?.tunnel || 'yes',
+
+        name:
+          element.tags?.name || 'Unnamed tunnel',
+
+        tunnelType:
+          element.tags?.tunnel || 'yes',
+
         coordinates,
+
         entrance: coordinates[0],
+
         exit: coordinates[coordinates.length - 1],
+
         distanceFromRoute: Math.round(
           minimumRouteDistance
         ),
@@ -284,7 +400,8 @@ export async function fetchTunnelsAlongRoute(routeCoordinates) {
     })
     .filter(
       tunnel =>
-        tunnel.distanceFromRoute <= ROUTE_MATCH_DISTANCE
+        tunnel.distanceFromRoute <=
+        ROUTE_MATCH_DISTANCE
     );
 
   console.log(

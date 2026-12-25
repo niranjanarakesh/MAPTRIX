@@ -1,3 +1,4 @@
+
 {
   "expo": {
     "name": "MAPTRIX",
@@ -15,7 +16,8 @@
       "supportsTablet": true
     },
     "plugins": [
-      "@maplibre/maplibre-react-native"
+      "@maplibre/maplibre-react-native",
+      "expo-notifications"
     ],
     "extra": {
       "eas": {

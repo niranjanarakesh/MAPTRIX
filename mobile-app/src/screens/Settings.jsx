@@ -8,17 +8,24 @@ import {
   ScrollView,
   Pressable,
   StatusBar,
+  Alert,
+  ActivityIndicator,
 } from 'react-native';
 
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { useTheme } from '../context/ThemeContext.jsx';
 
+import {
+  sendLocalNotification,
+} from '../services/notificationService.js';
+
 export default function Settings({ navigation }) {
   const { isDark, colors: themeColors, toggleTheme } = useTheme();
 
   const [voiceAlerts, setVoiceAlerts] = useState(true);
   const [nightMap, setNightMap] = useState(true);
+  const [testingNotification, setTestingNotification] = useState(false);
 
   const colors = {
     bg: themeColors.background,
@@ -31,6 +38,46 @@ export default function Settings({ navigation }) {
     accent: '#00D8FF',
     accentText: '#005A6C',
     green: isDark ? '#4AE176' : '#16A34A',
+  };
+
+  // Send a test notification.
+  const handleTestNotification = async () => {
+    if (testingNotification) return;
+
+    setTestingNotification(true);
+
+    try {
+      const result = await sendLocalNotification({
+        title: 'MAPTRIX Notification Test',
+        body: 'Success! Your MAPTRIX safety notifications are working.',
+        type: 'test',
+        data: {
+          screen: 'Settings',
+          test: true,
+        },
+      });
+
+      if (result) {
+        Alert.alert(
+          'Notification sent!',
+          'MAPTRIX successfully triggered a test notification. Check your Android notification tray.'
+        );
+      } else {
+        Alert.alert(
+          'Notification unavailable',
+          'Notification permission may be disabled. Please check Settings > Apps > MAPTRIX > Notifications.'
+        );
+      }
+    } catch (error) {
+      console.error('Test notification error:', error);
+
+      Alert.alert(
+        'Test failed',
+        'MAPTRIX could not send the test notification. Please check the app logs.'
+      );
+    } finally {
+      setTestingNotification(false);
+    }
   };
 
   const SettingRow = ({
@@ -202,7 +249,7 @@ export default function Settings({ navigation }) {
             <SettingRow
               icon="◉"
               title="Permissions & Sensor Status"
-              description="Location, IMU & SMS permissions"
+              description="Location, IMU & notification permissions"
               iconColor={colors.green}
               onPress={() =>
                 navigation.navigate('PermissionsSensorStatus')
@@ -225,6 +272,73 @@ export default function Settings({ navigation }) {
               value={nightMap}
               onToggle={() => setNightMap(!nightMap)}
             />
+          </View>
+
+          {/* Notification Testing */}
+          <View style={styles.section}>
+            <SectionTitle>NOTIFICATION TESTING</SectionTitle>
+
+            <View
+              style={[
+                styles.notificationCard,
+                {
+                  backgroundColor: colors.card,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              <View style={styles.notificationHeader}>
+                <Text style={styles.notificationIcon}>🔔</Text>
+
+                <View style={{ flex: 1 }}>
+                  <Text
+                    style={[
+                      styles.rowTitle,
+                      { color: colors.text },
+                    ]}
+                  >
+                    MAPTRIX Safety Notifications
+                  </Text>
+
+                  <Text
+                    style={[
+                      styles.rowDescription,
+                      { color: colors.muted },
+                    ]}
+                  >
+                    Test local notifications on this device.
+                  </Text>
+                </View>
+              </View>
+
+              <Pressable
+                onPress={handleTestNotification}
+                disabled={testingNotification}
+                style={[
+                  styles.testButton,
+                  {
+                    opacity: testingNotification ? 0.65 : 1,
+                  },
+                ]}
+              >
+                {testingNotification ? (
+                  <ActivityIndicator color="#005A6C" />
+                ) : (
+                  <Text style={styles.testButtonText}>
+                    🔔  Send Test Notification
+                  </Text>
+                )}
+              </Pressable>
+
+              <Text
+                style={[
+                  styles.notificationHint,
+                  { color: colors.muted },
+                ]}
+              >
+                This test generates a notification on your current phone.
+              </Text>
+            </View>
           </View>
 
           {/* System */}
@@ -396,5 +510,43 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     backgroundColor: '#FFFFFF',
     elevation: 2,
+  },
+
+  notificationCard: {
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 15,
+    gap: 15,
+  },
+
+  notificationHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+
+  notificationIcon: {
+    fontSize: 27,
+  },
+
+  testButton: {
+    backgroundColor: '#00D8FF',
+    paddingVertical: 14,
+    paddingHorizontal: 12,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 48,
+  },
+
+  testButtonText: {
+    color: '#005A6C',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+
+  notificationHint: {
+    fontSize: 11,
+    lineHeight: 16,
   },
 });
