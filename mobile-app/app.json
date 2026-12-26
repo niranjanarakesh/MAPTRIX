@@ -14,6 +14,15 @@
     },
     "ios": {
       "supportsTablet": true
+    },
+    "plugins": [
+      "@maplibre/maplibre-react-native",
+      "expo-notifications"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "6ec1f392-a403-4a81-930d-c61c285321e8"
+      }
     }
   }
 }
