@@ -1731,6 +1731,11 @@ export default function LiveNavigation({
           >
             <Camera
               ref={cameraRef}
+              trackUserLocation={
+                effectiveGPS && gpsPermission && !simulatedTunnel
+                  ? 'heading'
+                  : undefined
+              }
               initialViewState={{
                 center: initialCenter,
                 zoom: 13,
